@@ -80,12 +80,14 @@ CONSOLE_HTML = """<!doctype html>
 let currentShell = false;
 let editingMemWs = null;
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  const options = Object.assign({}, opts || {});
+  options.headers = Object.assign({'X-Nerve-Console': '1'}, options.headers || {});
+  const res = await fetch(path, options);
   if (!res.ok) throw new Error('HTTP ' + res.status);
   return res.json();
 }
 function esc(s) {
-  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 async function refresh() {
   try {

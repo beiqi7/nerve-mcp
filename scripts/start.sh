@@ -44,7 +44,7 @@ KEY_FILE="${RUNTIME_DIR}/secret.key"
 echo "[1/3] Starting Nerve on 127.0.0.1:${PORT}..."
 nohup "${SCRIPT_DIR}/nerve" serve \
   --config "${CONFIG_FILE}" \
-  "${ROOT_ARGS[@]}" \
+  ${ROOT_ARGS[@]+"${ROOT_ARGS[@]}"} \
   --key-file "${KEY_FILE}" \
   --runtime-dir "${RUNTIME_DIR}" \
   --log-file "${RUNTIME_DIR}/requests.log" \

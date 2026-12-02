@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 MAX_RESPONSE_BYTES = 32 * 1024
@@ -65,6 +66,9 @@ def probe_loopback(
             raise ValueError("path must start with '/' and contain no whitespace or CRLF")
 
         url = f"http://127.0.0.1:{port}{clean_path}"
+        parsed = urlparse(url)
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != port:
+            raise ValueError("Security refusal: probe URL must resolve strictly to http://127.0.0.1:<port>")
         req_headers = {"User-Agent": "Nerve-LocalProbe/0.3"}
         if isinstance(headers, dict):
             for k, v in headers.items():

@@ -159,6 +159,25 @@ class NerveServer:
                 lower_hdrs = {k.lower() for k in self.headers.keys()}
                 if any(h in lower_hdrs for h in PROXY_HEADERS):
                     return False
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                if host_hdr:
+                    # Guard against DNS rebinding attacks
+                    host_only = host_hdr.rsplit(":", 1)[0] if (":" in host_hdr and not host_hdr.endswith("]")) else host_hdr
+                    if host_only not in ("127.0.0.1", "localhost", "[::1]"):
+                        return False
+                return True
+
+            def _check_console_csrf(self, require_header: bool = False) -> bool:
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    po = urlparse(origin)
+                    if po.scheme != "http" or po.hostname not in ("127.0.0.1", "localhost", "::1"):
+                        return False
+                sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if sfs and sfs not in ("same-origin", "none"):
+                    return False
+                if require_header and self.headers.get("X-Nerve-Console") != "1":
+                    return False
                 return True
 
             def _check_mcp_path(self, path: str) -> bool:
@@ -172,10 +191,11 @@ class NerveServer:
                     "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Session-Id",
                 )
 
-            def _send_json(self, status: int, obj: Any, extra: Optional[Dict[str, str]] = None) -> None:
+            def _send_json(self, status: int, obj: Any, extra: Optional[Dict[str, str]] = None, *, cors: bool = False) -> None:
                 body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
-                self._send_cors()
+                if cors:
+                    self._send_cors()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 if extra:
@@ -188,13 +208,15 @@ class NerveServer:
                 body = html.encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_empty(self, status: int, extra: Optional[Dict[str, str]] = None) -> None:
+            def _send_empty(self, status: int, extra: Optional[Dict[str, str]] = None, *, cors: bool = False) -> None:
                 self.send_response(status)
-                self._send_cors()
+                if cors:
+                    self._send_cors()
                 self.send_header("Content-Length", "0")
                 if extra:
                     for k, v in extra.items():
@@ -211,7 +233,11 @@ class NerveServer:
                 return json.loads(raw.decode("utf-8", errors="replace"))
 
             def do_OPTIONS(self) -> None:
-                self._send_empty(204)
+                path = urlparse(self.path).path
+                if self._check_mcp_path(path):
+                    self._send_empty(204, cors=True)
+                    return
+                self._send_empty(403)
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
@@ -278,6 +304,9 @@ class NerveServer:
 
                 if path in ("/abort", "/api/toggle-shell", "/api/ws-mode", "/api/job-stop", "/api/snapshot-restore", "/api/memory"):
                     if not self._is_direct_loopback():
+                        self._send_empty(403)
+                        return
+                    if not self._check_console_csrf(require_header=path.startswith("/api/")):
                         self._send_empty(403)
                         return
                     if path == "/abort":
@@ -360,10 +389,11 @@ class NerveServer:
                     self._send_json(
                         400,
                         {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+                        cors=True,
                     )
                     return
                 except ValueError as exc:
-                    self._send_json(413, {"error": str(exc)})
+                    self._send_json(413, {"error": str(exc)}, cors=True)
                     return
 
                 t0 = time.monotonic()
@@ -388,9 +418,9 @@ class NerveServer:
                         }
                     )
                     if not responses:
-                        self._send_empty(202)
+                        self._send_empty(202, cors=True)
                         return
-                    self._send_json(200, responses, {"MCP-Protocol-Version": DEFAULT_VERSION})
+                    self._send_json(200, responses, {"MCP-Protocol-Version": DEFAULT_VERSION}, cors=True)
                     return
 
                 method = payload.get("method") if isinstance(payload, dict) else None
@@ -415,7 +445,7 @@ class NerveServer:
                 )
 
                 if resp is None:
-                    self._send_empty(202)
+                    self._send_empty(202, cors=True)
                     return
 
                 proto_ver = DEFAULT_VERSION
@@ -424,7 +454,7 @@ class NerveServer:
                 elif req_proto in SUPPORTED_VERSIONS:
                     proto_ver = req_proto
 
-                self._send_json(200, resp, {"MCP-Protocol-Version": proto_ver})
+                self._send_json(200, resp, {"MCP-Protocol-Version": proto_ver}, cors=True)
 
         class ReusableThreadingHTTPServer(ThreadingHTTPServer):
             allow_reuse_address = True

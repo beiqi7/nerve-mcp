@@ -152,6 +152,10 @@ class WorkspaceSandbox:
             real_target = os.path.realpath(joined)
             if not (real_target == self.root or real_target.startswith(self.root + os.sep)):
                 raise SandboxError(f"Path resolves outside workspace '{self.name}': {rel_path}")
+            rel_real = os.path.relpath(real_target, self.root)
+            real_parts = rel_real.split(os.sep)
+            if real_parts and real_parts[0] in (".git", INTERNAL_DIR):
+                raise SandboxError(f"Path resolves into restricted directory '{real_parts[0]}': {rel_path}")
             return real_target
 
         real_target = os.path.realpath(joined)

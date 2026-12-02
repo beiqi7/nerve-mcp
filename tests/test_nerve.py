@@ -278,24 +278,59 @@ class TestNerveV3(unittest.TestCase):
     def test_console_security_live_ws_mode_and_shell_toggle(self) -> None:
         _, base, mcp_url = self._start(enable_shell=False)
 
-        # Direct loopback console works; proxied requests get 403
-        code, html, _ = http_req(f"{base}/")
+        # Direct loopback console works and emits NO wildcard CORS header
+        code, html, hdrs = http_req(f"{base}/")
         self.assertEqual(code, 200)
         self.assertIn("Nerve", html)
+        self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+
+        code, _, api_hdrs = http_req(f"{base}/api/state")
+        self.assertEqual(code, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", api_hdrs)
+
+        # Proxied requests, DNS rebinding Host, and cross-site CSRF get 403
         for path, method in [("/", "GET"), ("/health", "GET"), ("/api/state", "GET"), ("/abort", "POST")]:
             c, _, _ = http_req(f"{base}{path}", method=method, headers={"X-Forwarded-For": "1.1.1.1"})
             self.assertEqual(c, 403)
+        c_rebind, _, _ = http_req(f"{base}/api/state", headers={"Host": "evil.example.com"})
+        self.assertEqual(c_rebind, 403)
+        c_no_hdr, _, _ = http_req(f"{base}/api/toggle-shell", method="POST", body={"enable": True})
+        self.assertEqual(c_no_hdr, 403)
+        c_csrf, _, _ = http_req(
+            f"{base}/api/toggle-shell",
+            method="POST",
+            body={"enable": True},
+            headers={"X-Nerve-Console": "1", "Origin": "https://evil.example.com"},
+        )
+        self.assertEqual(c_csrf, 403)
+        c_sfs, _, _ = http_req(
+            f"{base}/abort",
+            method="POST",
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(c_sfs, 403)
 
+        # Symlink pointing to .git must be rejected even on create=true
+        os.symlink(os.path.join(self.ws_rw, ".git"), os.path.join(self.ws_rw, "git_link"))
+        git_esc = self._call(
+            mcp_url,
+            "file_apply",
+            {"edits": [{"path": "git_link/hooks/evil", "create": True, "content": "#!/bin/sh\n"}]},
+        )["result"]
+        self.assertTrue(git_esc["isError"])
+        self.assertIn("restricted directory", git_esc["content"][0]["text"])
+
+        console_hdr = {"X-Nerve-Console": "1"}
         # Toggle workspace 'api' to ro live -> file_apply rejected
-        c, _, _ = http_req(f"{base}/api/ws-mode", method="POST", body={"workspace": "api", "mode": "ro"})
+        c, _, _ = http_req(f"{base}/api/ws-mode", method="POST", body={"workspace": "api", "mode": "ro"}, headers=console_hdr)
         self.assertEqual(c, 200)
         ro_err = self._call(mcp_url, "file_apply", {"edits": [{"path": "z.txt", "create": True, "content": "x"}]})["result"]
         self.assertTrue(ro_err["isError"])
-        http_req(f"{base}/api/ws-mode", method="POST", body={"workspace": "api", "mode": "rw"})
+        http_req(f"{base}/api/ws-mode", method="POST", body={"workspace": "api", "mode": "rw"}, headers=console_hdr)
 
         # Toggle shell_run ON live
         self.assertEqual(self._call(mcp_url, "shell_run", {"command": "echo hi"})["error"]["code"], -32601)
-        http_req(f"{base}/api/toggle-shell", method="POST", body={"enable": True})
+        http_req(f"{base}/api/toggle-shell", method="POST", body={"enable": True}, headers=console_hdr)
         ok_sh = json.loads(self._call(mcp_url, "shell_run", {"command": "echo nerve-v3"})["result"]["content"][0]["text"])
         self.assertEqual(ok_sh["exit_code"], 0)
         self.assertIn("nerve-v3", ok_sh["stdout"])
