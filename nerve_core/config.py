@@ -26,6 +26,7 @@ class CommandPreset:
     description: str = ""
     timeout_s: int = 30
     allow_extra_args: bool = False
+    read_only: bool = False
 
 
 @dataclass
@@ -49,48 +50,56 @@ DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
         "description": "Show git branch and short working-tree status",
         "timeout_s": 10,
         "allow_extra_args": False,
+        "read_only": True,
     },
     "git_log": {
         "argv": ["git", "log", "-n", "15", "--oneline", "--decorate"],
         "description": "Show last 15 git commits",
         "timeout_s": 10,
         "allow_extra_args": False,
+        "read_only": True,
     },
     "python_compileall": {
         "argv": ["python3", "-m", "compileall", "-q", "."],
         "description": "Syntax-check all Python files in workspace",
         "timeout_s": 30,
         "allow_extra_args": False,
+        "read_only": True,
     },
     "pytest": {
         "argv": ["python3", "-m", "pytest", "-q"],
         "description": "Run pytest suite",
         "timeout_s": 120,
         "allow_extra_args": True,
+        "read_only": True,
     },
     "python_unittest": {
         "argv": ["python3", "-m", "unittest", "discover", "-v"],
         "description": "Run Python unittest discovery",
         "timeout_s": 120,
         "allow_extra_args": True,
+        "read_only": True,
     },
     "go_test": {
         "argv": ["go", "test", "./..."],
         "description": "Run Go tests",
         "timeout_s": 120,
         "allow_extra_args": True,
+        "read_only": True,
     },
     "npm_test": {
         "argv": ["npm", "test"],
         "description": "Run npm test script",
         "timeout_s": 120,
         "allow_extra_args": False,
+        "read_only": False,
     },
     "cargo_check": {
         "argv": ["cargo", "check"],
         "description": "Run cargo check",
         "timeout_s": 120,
         "allow_extra_args": False,
+        "read_only": True,
     },
 }
 
@@ -126,6 +135,7 @@ def parse_presets(raw_presets: Dict[str, Any]) -> Dict[str, CommandPreset]:
             description=str(spec.get("description", "")),
             timeout_s=min(max(int(spec.get("timeout_s", 30)), 1), 180),
             allow_extra_args=bool(spec.get("allow_extra_args", False)),
+            read_only=bool(spec.get("read_only", False)),
         )
     return presets
 

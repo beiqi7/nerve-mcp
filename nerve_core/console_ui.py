@@ -96,7 +96,7 @@ async function refresh() {
     document.getElementById('ver').textContent = 'v' + st.version;
     document.getElementById('uptime').textContent = 'up ' + st.uptime_seconds + 's';
     const stBtn = document.getElementById('shellToggle');
-    stBtn.textContent = 'shell_run: ' + (currentShell ? 'ON (11 tools)' : 'OFF (safe 10 tools)');
+    stBtn.textContent = 'shell_run: ' + (currentShell ? 'ON (' + st.tools.length + ' tools)' : 'OFF (safe ' + st.tools.length + ' tools)');
     stBtn.className = currentShell ? 'danger' : 'primary';
 
     document.getElementById('wsCount').textContent = st.workspaces.length + ' registered';
@@ -139,8 +139,8 @@ async function refresh() {
     document.getElementById('telBody').innerHTML = st.telemetry.length ? st.telemetry.slice().reverse().slice(0, 20).map(e => `
       <tr>
         <td class="muted">${esc((e.ts||'').slice(11,19))}</td>
-        <td>${esc(e.tool || e.method || e.event || '-')}</td>
-        <td><span class="pill ${e.status < 300 ? 'ok' : 'err'}">${esc(e.status || '')}</span></td>
+        <td><b>${esc(e.tool || e.method || e.event || '-')}</b>${e.args ? `<div class="muted">${esc(JSON.stringify(e.args))}</div>` : ''}</td>
+        <td><span class="pill ${(e.status < 300 && !e.is_error) ? 'ok' : 'err'}">${esc(e.is_error ? 'ERR' : (e.status || ''))}</span>${e.resp_bytes ? ` <span class="muted">${(e.resp_bytes/1024).toFixed(1)}K</span>` : ''}</td>
         <td>${e.elapsed_ms !== undefined ? e.elapsed_ms + 'ms' : '-'}</td>
       </tr>`).join('') : '<tr><td colspan="4" class="muted">Waiting for Gemini Web requests...</td></tr>';
   } catch (err) {

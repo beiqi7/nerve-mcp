@@ -52,13 +52,19 @@ def auto_detect_verify_preset(workspace_root: str, presets: Dict[str, CommandPre
         ("Cargo.toml", "cargo_check"),
         ("go.mod", "go_test"),
         ("package.json", "npm_test"),
-        ("pyproject.toml", "pytest"),
         ("pytest.ini", "pytest"),
+        ("pyproject.toml", "pytest"),
     ]
     for marker, preset_name in candidates:
         if os.path.isfile(os.path.join(workspace_root, marker)) and preset_name in presets:
             return preset_name
-    # Check if any .py files exist in top level
+    tests_dir = os.path.join(workspace_root, "tests")
+    if os.path.isdir(tests_dir) and "python_unittest" in presets:
+        try:
+            if any(f.startswith("test_") and f.endswith(".py") for f in os.listdir(tests_dir)):
+                return "python_unittest"
+        except OSError:
+            pass
     try:
         if any(f.endswith(".py") for f in os.listdir(workspace_root)):
             if "python_compileall" in presets:

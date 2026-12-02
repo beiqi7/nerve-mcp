@@ -1,4 +1,4 @@
-"""Nerve v0.3.0 unified MCP tool definitions, server instructions, and handlers."""
+"""Nerve v0.4.0 MCP tools: strict read/write separation (fewer Allow popups), compact schemas, and smart reading."""
 
 from __future__ import annotations
 
@@ -15,98 +15,69 @@ from .probe import probe_loopback
 from .symbols import extract_symbols, find_symbol_span
 from .workspace import EXCLUDED_DIRS, SandboxError, WorkspaceRegistry, detect_project_manifest
 
-SMART_FULL_LINE_THRESHOLD = 250
-SMART_HEAD_LINES = 60
+SMART_FULL_LINE_THRESHOLD = 600
+SMART_HEAD_LINES = 80
+SMART_TAIL_LINES = 40
+
+
+def _ro_presets(config: NerveConfig) -> List[str]:
+    return sorted(k for k, p in config.presets.items() if p.read_only)
+
+
+def _all_presets(config: NerveConfig) -> List[str]:
+    return sorted(config.presets.keys())
 
 
 def build_server_instructions(config: NerveConfig, registry: WorkspaceRegistry) -> str:
-    ws_summary = ", ".join(f"{w.name}({w.mode})" for w in registry.workspaces.values())
-    presets = ", ".join(sorted(config.presets.keys())) or "(none)"
+    ws_list = ", ".join(f"{w.name}({w.mode})" for w in registry.workspaces.values())
+    ro_p = ", ".join(_ro_presets(config)) or "none"
     shell_note = (
-        "shell_run is ENABLED for arbitrary Linux bash commands (not OS-sandboxed; confirm carefully before destructive commands)."
+        "shell_run is ON (arbitrary Linux bash; confirm destructive ops)."
         if config.enable_shell
-        else "shell_run is DISABLED (safe mode); use preset_run, job_control, and local_probe."
+        else "shell_run is OFF (safe mode)."
     )
     return (
-        f"You are connected to Nerve, a Linux multi-workspace MCP gateway. "
-        f"Registered workspaces: [{ws_summary}] (default: '{registry.default_workspace}'). "
-        "Recommended compact workflow: "
-        "(1) Call ws_inspect first to get registered workspaces, directory tree, detected stack/scripts, git status, active jobs, and persistent .nerve/memory.md notes. "
-        "(2) Use file_read (supports symbol='Class.method', outline_only=true, auto-smart mode on large files, or line ranges) and file_search to navigate quickly. "
-        "(3) Use vcs_inspect for git diff/log/blame/show. "
-        "(4) Apply changes atomically via file_apply (supports dry_run=true preview and verify='auto'); manage checkpoints with snapshot_manage. "
-        "(5) Run long builds/dev servers with job_control and verify live localhost endpoints via local_probe without needing raw shell access. "
-        "(6) Persist decisions and TODOs across chats via ws_memory. "
-        f"Presets: [{presets}]. {shell_note}"
+        f"Nerve Linux MCP gateway. Workspaces: [{ws_list}] (default: '{registry.default_workspace}'). "
+        "Minimize turns & user confirmations: "
+        "(1) Call ws_inspect once to see tree, stack/scripts, git status, memory, jobs, snapshots. "
+        "(2) Batch up to 8 targets in ONE file_read call (supports symbol, grep, outline_only, or line ranges; <=600-line files return in full). "
+        "(3) Bundle ALL edits for a task into ONE file_apply call with verify='auto' so editing + testing takes a single confirmation. "
+        f"(4) Use check_run for read-only tests/checks [{ro_p}] and state_inspect for job logs/snapshots (zero confirmation popup). "
+        "(5) Use local_probe to test localhost services and ws_memory to persist notes across chats. "
+        f"{shell_note}"
     )
 
 
 def get_tool_definitions(config: NerveConfig, registry: WorkspaceRegistry) -> List[Dict[str, Any]]:
     ws_names = ", ".join(f"{w.name}({w.mode})" for w in registry.workspaces.values())
-    preset_desc = ", ".join(sorted(config.presets.keys())) or "none"
+    ro_desc = ", ".join(_ro_presets(config)) or "none"
+    all_desc = ", ".join(_all_presets(config)) or "none"
+    ws_prop = {"type": "string", "description": f"Workspace alias (default '{registry.default_workspace}'; {ws_names})."}
 
-    ws_prop = {
-        "type": "string",
-        "description": f"Optional workspace alias (default: '{registry.default_workspace}'). Registered: {ws_names}.",
-    }
+    ro_ann = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+    rw_ann = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
 
     tools: List[Dict[str, Any]] = [
         {
             "name": "ws_inspect",
-            "description": (
-                "Inspect registered workspaces (ro/rw), target directory tree, auto-detected project stack & manifest scripts, "
-                "git status/diff summary, persistent .nerve/memory.md notes, active background jobs, snapshots, and recent session ledger."
-            ),
+            "description": "Inspect workspaces, directory tree, detected stack/scripts, git status, persistent memory, jobs, and snapshots.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": ws_prop,
-                    "subpath": {"type": "string", "description": "Optional relative subdirectory (default '.')."},
-                    "depth": {"type": "integer", "minimum": 1, "maximum": 6, "description": "Tree depth (default 3)."},
-                    "max_entries": {"type": "integer", "minimum": 10, "maximum": 2000, "description": "Max tree entries (default 500)."},
+                    "subpath": {"type": "string", "description": "Relative subdir (default '.')."},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 6},
+                    "max_entries": {"type": "integer", "minimum": 10, "maximum": 2000},
                 },
                 "additionalProperties": False,
             },
-            "annotations": {
-                "title": "Workspace Inspect",
-                "readOnlyHint": True,
-                "destructiveHint": False,
-                "idempotentHint": True,
-                "openWorldHint": False,
-            },
-        },
-        {
-            "name": "ws_memory",
-            "description": (
-                "Read, append, or replace persistent cross-chat project memory (.nerve/memory.md) for a workspace. "
-                "Store architecture notes, conventions, commands, and TODOs so new Gemini chats keep full continuity."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace": ws_prop,
-                    "action": {"type": "string", "enum": ["read", "append", "replace"]},
-                    "content": {"type": "string", "description": "Markdown content (required for append/replace)."},
-                },
-                "required": ["action"],
-                "additionalProperties": False,
-            },
-            "annotations": {
-                "title": "Workspace Memory",
-                "readOnlyHint": False,
-                "destructiveHint": False,
-                "idempotentHint": False,
-                "openWorldHint": False,
-            },
+            "annotations": {"title": "Workspace Inspect", **ro_ann},
         },
         {
             "name": "file_read",
             "description": (
-                "Smart unified reader for up to 8 targets in one call. Each target supports: "
-                "(a) symbol='ClassName.method' to jump straight to a symbol definition, "
-                "(b) outline_only=true for structural symbols with line spans, "
-                "(c) explicit start_line/end_line range, or "
-                "(d) smart default (reads full file if <=250 lines, or head + symbol outline if >250 lines; set full=true to force full read)."
+                "Batch-read up to 8 targets in one call. Each target supports: symbol ('Class.method'), grep (in-file regex + context), "
+                "outline_only, start_line/end_line, or smart default (full if <=600 lines; head+tail+outline if >600)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -119,96 +90,142 @@ def get_tool_definitions(config: NerveConfig, registry: WorkspaceRegistry) -> Li
                         "items": {
                             "type": "object",
                             "properties": {
-                                "path": {"type": "string", "description": "Relative file path inside workspace."},
-                                "outline_only": {"type": "boolean", "description": "Return structural outline with line spans only."},
-                                "symbol": {"type": "string", "description": "Read exact definition of a symbol (e.g. 'Greeter.hello' or 'Start')."},
-                                "start_line": {"type": "integer", "minimum": 1, "description": "1-based start line."},
-                                "end_line": {"type": "integer", "minimum": 1, "description": "1-based inclusive end line."},
-                                "full": {"type": "boolean", "description": "Force full read even when file >250 lines (default false)."},
+                                "path": {"type": "string"},
+                                "symbol": {"type": "string"},
+                                "grep": {"type": "string", "description": "In-file regex to extract matching blocks."},
+                                "context": {"type": "integer", "minimum": 0, "maximum": 30, "description": "Context lines for grep (default 8)."},
+                                "outline_only": {"type": "boolean"},
+                                "start_line": {"type": "integer", "minimum": 1},
+                                "end_line": {"type": "integer", "minimum": 1},
+                                "full": {"type": "boolean"},
                             },
                             "required": ["path"],
                             "additionalProperties": False,
                         },
                     },
-                    "max_bytes": {"type": "integer", "minimum": 4096, "maximum": 262144, "description": "Byte budget (default 98304)."},
+                    "max_bytes": {"type": "integer", "minimum": 4096, "maximum": 262144},
                 },
                 "required": ["targets"],
                 "additionalProperties": False,
             },
-            "annotations": {
-                "title": "Smart File Read",
-                "readOnlyHint": True,
-                "destructiveHint": False,
-                "idempotentHint": True,
-                "openWorldHint": False,
-            },
+            "annotations": {"title": "Smart File Read", **ro_ann},
         },
         {
             "name": "file_search",
-            "description": "Search text or regex across a workspace (skipping binaries and excluded dirs), with surrounding context lines.",
+            "description": "Search regex/literal text across workspace files with context lines.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": ws_prop,
-                    "query": {"type": "string", "description": "Search pattern (regex by default)."},
-                    "regex": {"type": "boolean", "description": "Treat query as regex (default true)."},
-                    "case_sensitive": {"type": "boolean", "description": "Case-sensitive matching (default false)."},
-                    "subpath": {"type": "string", "description": "Optional relative subdirectory."},
-                    "glob": {"type": "string", "description": "Optional filename glob filter (e.g. '*.py')."},
-                    "context": {"type": "integer", "minimum": 0, "maximum": 6, "description": "Context lines (default 2)."},
-                    "max_hits": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max hits (default 60)."},
+                    "query": {"type": "string"},
+                    "regex": {"type": "boolean"},
+                    "case_sensitive": {"type": "boolean"},
+                    "subpath": {"type": "string"},
+                    "glob": {"type": "string"},
+                    "context": {"type": "integer", "minimum": 0, "maximum": 6},
+                    "max_hits": {"type": "integer", "minimum": 1, "maximum": 200},
                 },
                 "required": ["query"],
                 "additionalProperties": False,
             },
-            "annotations": {
-                "title": "File Search",
-                "readOnlyHint": True,
-                "destructiveHint": False,
-                "idempotentHint": True,
-                "openWorldHint": False,
-            },
+            "annotations": {"title": "File Search", **ro_ann},
         },
         {
             "name": "vcs_inspect",
-            "description": (
-                "Read-only Git inspector for a workspace. Actions: "
-                "'diff' (working tree / staged / base_ref + untracked files), "
-                "'log' (recent commits, optionally filtered by path), "
-                "'blame' (line-range git blame on a file), "
-                "'show' (inspect a commit ref)."
-            ),
+            "description": "Read-only Git inspector: diff, log, blame, or show.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": ws_prop,
-                    "action": {"type": "string", "enum": ["diff", "log", "blame", "show"], "description": "Git inspection action (default 'diff')."},
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional relative paths (for diff/log)."},
-                    "path": {"type": "string", "description": "Single relative file path (required for blame)."},
-                    "staged": {"type": "boolean", "description": "Show staged (--cached) diff (default false)."},
-                    "ref": {"type": "string", "description": "Git ref (base_ref for diff, commit ref for show)."},
-                    "start_line": {"type": "integer", "minimum": 1, "description": "1-based start line for blame."},
-                    "end_line": {"type": "integer", "minimum": 1, "description": "1-based end line for blame."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max commits for log (default 20)."},
-                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 15, "description": "Diff context lines (default 3)."},
-                    "max_bytes": {"type": "integer", "minimum": 4096, "maximum": 262144, "description": "Max output bytes (default 98304)."},
+                    "action": {"type": "string", "enum": ["diff", "log", "blame", "show"]},
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "path": {"type": "string", "description": "File path for blame."},
+                    "staged": {"type": "boolean"},
+                    "ref": {"type": "string"},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 15},
+                    "max_bytes": {"type": "integer", "minimum": 4096, "maximum": 262144},
                 },
                 "additionalProperties": False,
             },
-            "annotations": {
-                "title": "VCS Inspector",
-                "readOnlyHint": True,
-                "destructiveHint": False,
-                "idempotentHint": True,
-                "openWorldHint": False,
+            "annotations": {"title": "VCS Inspect", **ro_ann},
+        },
+        {
+            "name": "state_inspect",
+            "description": "Read-only inspection of background jobs, incremental job logs, snapshots, snapshot diffs, or workspace memory (zero confirmation).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "kind": {"type": "string", "enum": ["jobs", "job_log", "snapshots", "snapshot_diff", "memory"]},
+                    "job_id": {"type": "string"},
+                    "offset_bytes": {"type": "integer", "minimum": 0},
+                    "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "snapshot_id": {"type": "string"},
+                },
+                "required": ["kind"],
+                "additionalProperties": False,
             },
+            "annotations": {"title": "State Inspect", **ro_ann},
+        },
+        {
+            "name": "check_run",
+            "description": f"Run a read-only test/lint/status preset via execve with zero confirmation. Presets: {ro_desc}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "preset": {"type": "string", "description": f"Read-only preset ({ro_desc})."},
+                    "subpath": {"type": "string"},
+                    "extra_args": {"type": "array", "items": {"type": "string"}},
+                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 180},
+                },
+                "required": ["preset"],
+                "additionalProperties": False,
+            },
+            "annotations": {"title": "Read-Only Check", **ro_ann},
+        },
+        {
+            "name": "local_probe",
+            "description": "Loopback-only (127.0.0.1) TCP/HTTP probe for local dev servers. Blocks external hosts, redirects, and Nerve's own port.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["http", "tcp"]},
+                    "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                    "path": {"type": "string"},
+                    "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]},
+                    "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "body": {"type": "string"},
+                    "timeout_s": {"type": "number", "minimum": 0.5, "maximum": 15},
+                },
+                "required": ["port"],
+                "additionalProperties": False,
+            },
+            "annotations": {"title": "Local Loopback Probe", **ro_ann},
+        },
+        {
+            "name": "ws_memory",
+            "description": "Persist cross-chat notes/TODOs in .nerve/memory.md (append or replace).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": {"type": "string", "enum": ["read", "append", "replace"]},
+                    "content": {"type": "string"},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+            "annotations": {"title": "Workspace Memory", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         },
         {
             "name": "file_apply",
             "description": (
-                "Atomically apply multi-file edits, file creations, or deletions in a writable (rw) workspace. "
-                "Validates all edits in memory first (zero writes on mismatch), supports dry_run=true to preview unified diffs "
-                "without touching disk, creates .nerve/snapshots/ backups automatically, and optionally runs verification (verify='auto' or preset)."
+                "Atomically edit/create/delete up to 20 files in one call with automatic .nerve/snapshots/ backup. "
+                "Pass verify='auto' to run project tests/checks in the same turn, or dry_run=true to preview diffs."
             ),
             "inputSchema": {
                 "type": "object",
@@ -221,140 +238,63 @@ def get_tool_definitions(config: NerveConfig, registry: WorkspaceRegistry) -> Li
                         "items": {
                             "type": "object",
                             "properties": {
-                                "path": {"type": "string", "description": "Relative file path."},
-                                "old_str": {"type": "string", "description": "Exact existing text to replace."},
-                                "new_str": {"type": "string", "description": "Replacement text."},
-                                "expect": {"type": "integer", "minimum": 1, "description": "Expected occurrence count (default 1)."},
-                                "create": {"type": "boolean", "description": "Create new file with 'content'."},
-                                "overwrite": {"type": "boolean", "description": "Allow replacing existing file when create=true."},
-                                "content": {"type": "string", "description": "Full content when create=true."},
-                                "delete": {"type": "boolean", "description": "Delete an existing file."},
+                                "path": {"type": "string"},
+                                "old_str": {"type": "string"},
+                                "new_str": {"type": "string"},
+                                "expect": {"type": "integer", "minimum": 1},
+                                "create": {"type": "boolean"},
+                                "overwrite": {"type": "boolean"},
+                                "content": {"type": "string"},
+                                "delete": {"type": "boolean"},
                             },
                             "required": ["path"],
                             "additionalProperties": False,
                         },
                     },
-                    "summary": {"type": "string", "description": "Short reason for this change."},
-                    "dry_run": {"type": "boolean", "description": "If true, validate and return unified diffs without modifying any files."},
-                    "verify": {"type": "string", "description": f"Optional verification after apply: 'auto' or preset ({preset_desc})."},
+                    "summary": {"type": "string"},
+                    "dry_run": {"type": "boolean"},
+                    "verify": {"type": "string", "description": f"'auto' or preset ({all_desc})."},
                 },
                 "required": ["edits"],
                 "additionalProperties": False,
             },
-            "annotations": {
-                "title": "Atomic File Apply",
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "idempotentHint": False,
-                "openWorldHint": False,
-            },
+            "annotations": {"title": "Atomic File Apply", **rw_ann},
         },
         {
-            "name": "snapshot_manage",
-            "description": (
-                "Manage atomic workspace checkpoints in .nerve/snapshots/. "
-                "Actions: 'list', 'diff' (compare snapshot vs current files), 'restore' (byte-for-byte restore + remove newly created files), 'prune' (keep last N)."
-            ),
+            "name": "snapshot_restore",
+            "description": "Restore files from a .nerve/snapshots/ checkpoint or prune old snapshots.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": ws_prop,
-                    "action": {"type": "string", "enum": ["list", "diff", "restore", "prune"]},
-                    "snapshot_id": {"type": "string", "description": "Optional snapshot_id (defaults to latest for diff/restore)."},
-                    "keep_last": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Snapshots to keep when action='prune' (default 5)."},
+                    "action": {"type": "string", "enum": ["restore", "prune"]},
+                    "snapshot_id": {"type": "string"},
+                    "keep_last": {"type": "integer", "minimum": 0, "maximum": 100},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
             },
-            "annotations": {
-                "title": "Snapshot Manager",
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "idempotentHint": False,
-                "openWorldHint": False,
-            },
+            "annotations": {"title": "Snapshot Restore", **rw_ann},
         },
         {
-            "name": "preset_run",
-            "description": f"Execute a shell-free allowlisted command preset directly via execve. Available presets: {preset_desc}.",
+            "name": "job_run",
+            "description": f"Run a sync preset ('run') or start/stop an async background job ('start'/'stop'). Presets: {all_desc}. Poll logs via state_inspect.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": ws_prop,
-                    "preset": {"type": "string", "description": f"Preset name ({preset_desc})."},
-                    "subpath": {"type": "string", "description": "Optional relative working directory."},
-                    "extra_args": {"type": "array", "items": {"type": "string"}, "description": "Extra args if preset allows."},
-                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 180, "description": "Timeout in seconds."},
-                },
-                "required": ["preset"],
-                "additionalProperties": False,
-            },
-            "annotations": {
-                "title": "Preset Command Runner",
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "idempotentHint": False,
-                "openWorldHint": False,
-            },
-        },
-        {
-            "name": "job_control",
-            "description": (
-                "Manage async background Linux jobs (long builds, test suites, local dev servers). "
-                "Actions: 'start' (preset, or bash command when shell_run is enabled), 'list', "
-                "'status' (live state + incremental log tail via offset_bytes or tail_lines), 'stop' (kill full process group)."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace": ws_prop,
-                    "action": {"type": "string", "enum": ["start", "list", "status", "stop"]},
-                    "preset": {"type": "string", "description": f"Preset to start in background ({preset_desc})."},
-                    "command": {"type": "string", "description": "Bash command to run in background (requires shell_run enabled)."},
-                    "extra_args": {"type": "array", "items": {"type": "string"}, "description": "Extra args for preset."},
-                    "subpath": {"type": "string", "description": "Optional relative working directory."},
-                    "job_id": {"type": "string", "description": "Target job_id (required for status/stop)."},
-                    "offset_bytes": {"type": "integer", "minimum": 0, "description": "Byte offset for incremental log polling."},
-                    "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Tail lines if offset_bytes omitted (default 80)."},
+                    "action": {"type": "string", "enum": ["run", "start", "stop"]},
+                    "preset": {"type": "string"},
+                    "command": {"type": "string", "description": "Bash command for async start (requires shell_run enabled)."},
+                    "extra_args": {"type": "array", "items": {"type": "string"}},
+                    "subpath": {"type": "string"},
+                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 180},
+                    "job_id": {"type": "string", "description": "Required for action='stop'."},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
             },
-            "annotations": {
-                "title": "Background Job Control",
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "idempotentHint": False,
-                "openWorldHint": False,
-            },
-        },
-        {
-            "name": "local_probe",
-            "description": (
-                "Strictly loopback-only (127.0.0.1) TCP/HTTP probe for verifying local dev servers started on this Linux box "
-                "without needing raw shell access. Blocks external hosts, redirects, and Nerve's own control port."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": {"type": "string", "enum": ["http", "tcp"], "description": "'http' request or 'tcp' port check (default 'http')."},
-                    "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Target loopback port on 127.0.0.1."},
-                    "path": {"type": "string", "description": "HTTP path starting with '/' (for mode='http', default '/')."},
-                    "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], "description": "HTTP method (default 'GET')."},
-                    "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional HTTP headers."},
-                    "body": {"type": "string", "description": "Optional HTTP request body string."},
-                    "timeout_s": {"type": "number", "minimum": 0.5, "maximum": 15, "description": "Timeout in seconds (default 5)."},
-                },
-                "required": ["port"],
-                "additionalProperties": False,
-            },
-            "annotations": {
-                "title": "Local Loopback Probe",
-                "readOnlyHint": True,
-                "destructiveHint": False,
-                "idempotentHint": True,
-                "openWorldHint": False,
-            },
+            "annotations": {"title": "Job & Preset Runner", **rw_ann},
         },
     ]
 
@@ -362,33 +302,78 @@ def get_tool_definitions(config: NerveConfig, registry: WorkspaceRegistry) -> Li
         tools.append(
             {
                 "name": "shell_run",
-                "description": (
-                    "Execute a synchronous Linux bash command (/bin/bash -lc) in a writable workspace or relative subpath. "
-                    "Supports 60s default / 270s max timeout, full process-group termination, and head+tail capture. "
-                    "WARNING: Not OS-sandboxed and not covered by snapshot_manage."
-                ),
+                "description": "Run a Linux /bin/bash -lc command (default 60s, max 270s, process-group kill). Not OS-sandboxed.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "workspace": ws_prop,
-                        "command": {"type": "string", "description": "Bash command line to execute."},
-                        "subpath": {"type": "string", "description": "Optional relative subdirectory."},
-                        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 270, "description": "Timeout in seconds (default 60, max 270)."},
+                        "command": {"type": "string"},
+                        "subpath": {"type": "string"},
+                        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 270},
                     },
                     "required": ["command"],
                     "additionalProperties": False,
                 },
-                "annotations": {
-                    "title": "Linux Shell Runner",
-                    "readOnlyHint": False,
-                    "destructiveHint": True,
-                    "idempotentHint": False,
-                    "openWorldHint": True,
-                },
+                "annotations": {"title": "Linux Shell Runner", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
             }
         )
 
     return tools
+
+
+def summarize_tool_args(name: str, args: Any) -> Dict[str, Any]:
+    """Build a compact, secret-free telemetry summary of tool arguments."""
+    if not isinstance(args, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    if isinstance(args.get("workspace"), str):
+        out["workspace"] = args["workspace"]
+    if name == "file_read" and isinstance(args.get("targets"), list):
+        out["targets"] = [
+            f"{t.get('path', '?')}" + (f"#{t['symbol']}" if t.get("symbol") else (f"/{t['grep']}" if t.get("grep") else ""))
+            for t in args["targets"][:8]
+            if isinstance(t, dict)
+        ]
+    elif name == "file_apply" and isinstance(args.get("edits"), list):
+        out["files"] = sorted({str(e.get("path", "?")) for e in args["edits"] if isinstance(e, dict)})[:10]
+        if args.get("dry_run"):
+            out["dry_run"] = True
+        if args.get("verify"):
+            out["verify"] = str(args["verify"])
+    elif name in ("check_run", "job_run"):
+        for k in ("action", "preset", "job_id"):
+            if args.get(k):
+                out[k] = str(args[k])
+    elif name == "state_inspect":
+        for k in ("kind", "job_id", "snapshot_id"):
+            if args.get(k):
+                out[k] = str(args[k])
+    elif name == "file_search":
+        out["query"] = str(args.get("query", ""))[:60]
+    elif name == "vcs_inspect":
+        out["action"] = str(args.get("action", "diff"))
+    elif name == "local_probe":
+        out["target"] = f"{args.get('mode', 'http')}:127.0.0.1:{args.get('port')}{args.get('path', '')}"
+    elif name == "shell_run":
+        out["cmd"] = str(args.get("command", ""))[:60]
+    return out
+
+
+def _closest_match_hint(cur: str, old_str: str) -> str:
+    """Return a short line-numbered hint near the closest matching line when old_str is not found."""
+    first_nonempty = next((ln.strip() for ln in old_str.splitlines() if ln.strip()), "")
+    if not first_nonempty:
+        return ""
+    lines = cur.splitlines()
+    stripped_lines = [ln.strip() for ln in lines]
+    matches = difflib.get_close_matches(first_nonempty, stripped_lines, n=1, cutoff=0.45)
+    if not matches:
+        return ""
+    idx = stripped_lines.index(matches[0])
+    lo = max(0, idx - 2)
+    hi = min(len(lines), idx + 4)
+    snippet = "\n".join(f"  L{i+1}: {lines[i]}" for i in range(lo, hi))
+    return f"\nClosest match near L{idx+1}:\n{snippet}"
 
 
 def _ok_text(text: str) -> Dict[str, Any]:
@@ -435,11 +420,12 @@ class ToolDispatcher:
             "file_read": self._file_read,
             "file_search": self._file_search,
             "vcs_inspect": self._vcs_inspect,
-            "file_apply": self._file_apply,
-            "snapshot_manage": self._snapshot_manage,
-            "preset_run": self._preset_run,
-            "job_control": self._job_control,
+            "state_inspect": self._state_inspect,
+            "check_run": self._check_run,
             "local_probe": self._local_probe,
+            "file_apply": self._file_apply,
+            "snapshot_restore": self._snapshot_restore,
+            "job_run": self._job_run,
             "shell_run": self._shell_run,
         }
         fn = handlers.get(name)
@@ -520,10 +506,11 @@ class ToolDispatcher:
                 "tree_truncated": truncated,
                 "tree": "\n".join(tree_lines),
                 "git": git_info,
-                "persistent_memory": mem if mem else "(empty - use ws_memory to save notes/TODOs across chats)",
+                "persistent_memory": mem if mem else "(empty)",
                 "background_jobs": self.job_mgr.list_jobs(workspace=ws.name)[:10],
                 "snapshots": ws.list_snapshots()[-5:],
                 "shell_run_enabled": self.config.enable_shell,
+                "read_only_check_presets": _ro_presets(self.config),
                 "auto_verify_preset": auto_detect_verify_preset(ws.root, self.config.presets),
                 "recent_ledger": self.registry.recent_ledger(ws.name, limit=10),
             }
@@ -586,6 +573,55 @@ class ToolDispatcher:
                     continuations.append({"path": rel_clean, "outline_only": True})
                 continue
 
+            with open(abs_p, "rb") as bf:
+                head = bf.read(4096)
+                if b"\x00" in head:
+                    parts.append(f"=== {rel_clean} [ERROR: Binary file skipped] ===\n")
+                    continue
+                raw = head + bf.read()
+
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            total_lines = len(lines)
+
+            # In-file grep mode (fast targeted snippet extraction in 1 round-trip)
+            grep_pat = spec.get("grep")
+            if grep_pat is not None:
+                if not isinstance(grep_pat, str) or not grep_pat:
+                    parts.append(f"=== {rel_clean} [ERROR: invalid grep] ===\n")
+                    continue
+                try:
+                    compiled = re.compile(grep_pat, re.IGNORECASE)
+                except re.error as exc:
+                    parts.append(f"=== {rel_clean} [ERROR: invalid regex: {exc}] ===\n")
+                    continue
+                ctx = min(max(int(spec.get("context", 8)), 0), 30)
+                ranges: List[Tuple[int, int]] = []
+                for idx, ln in enumerate(lines):
+                    if compiled.search(ln):
+                        lo = max(0, idx - ctx)
+                        hi = min(total_lines - 1, idx + ctx)
+                        if ranges and lo <= ranges[-1][1] + 1:
+                            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+                        else:
+                            ranges.append((lo, hi))
+                header = f"=== GREP {ws.name}:{rel_clean} /{grep_pat}/ ({len(ranges)} block(s) of {total_lines} lines) ===\n"
+                if not ranges:
+                    parts.append(header + "(no matches)\n")
+                    continue
+                chunks = [header]
+                for lo, hi in ranges[:15]:
+                    chunks.append(f"--- L{lo+1}-L{hi+1} ---\n")
+                    for i in range(lo, hi + 1):
+                        chunks.append(f"L{i+1}: {lines[i]}\n")
+                block = "".join(chunks)
+                b_len = len(block.encode("utf-8"))
+                if b_len <= budget_left or not parts:
+                    parts.append(block)
+                    budget_left = max(0, budget_left - b_len)
+                else:
+                    continuations.append({"path": rel_clean, "grep": grep_pat})
+                continue
+
             symbol = spec.get("symbol")
             start_line = spec.get("start_line")
             end_line = spec.get("end_line")
@@ -605,17 +641,7 @@ class ToolDispatcher:
                 end_line = span.end_line
                 symbol_banner = f" symbol={span.qualified_name}"
 
-            with open(abs_p, "rb") as bf:
-                head = bf.read(4096)
-                if b"\x00" in head:
-                    parts.append(f"=== {rel_clean} [ERROR: Binary file skipped] ===\n")
-                    continue
-                raw = head + bf.read()
-
-            lines = raw.decode("utf-8", errors="replace").splitlines()
-            total_lines = len(lines)
-
-            # Smart auto-summary on large files when no explicit line range/symbol/full was requested
+            # Smart summary only for genuinely large files (>600 lines) when no explicit range/symbol/full
             if (
                 symbol is None
                 and start_line is None
@@ -626,14 +652,19 @@ class ToolDispatcher:
                 mode, _, spans = extract_symbols(abs_p)
                 header = (
                     f"=== SMART PREVIEW {ws.name}:{rel_clean} ({total_lines} lines > {SMART_FULL_LINE_THRESHOLD}; "
-                    f"showing first {SMART_HEAD_LINES} lines + {len(spans)} symbols; pass symbol/start_line/full=true for details) ===\n"
+                    f"showing head {SMART_HEAD_LINES} + tail {SMART_TAIL_LINES} + {len(spans)} symbols; "
+                    f"use symbol/grep/start_line/full=true for details) ===\n"
                 )
                 head_text = "".join(f"L{i+1}: {lines[i]}\n" for i in range(min(SMART_HEAD_LINES, total_lines)))
-                outline_text = "--- SYMBOLS (" + mode + ") ---\n" + "".join(
+                tail_start = max(SMART_HEAD_LINES, total_lines - SMART_TAIL_LINES)
+                tail_text = f"... ({tail_start - SMART_HEAD_LINES} lines omitted) ...\n" + "".join(
+                    f"L{i+1}: {lines[i]}\n" for i in range(tail_start, total_lines)
+                )
+                outline_text = f"--- SYMBOLS ({mode}) ---\n" + "".join(
                     f"L{sp.start_line}-{sp.end_line} [{sp.kind}] {sp.qualified_name}: {sp.signature}\n"
                     for sp in spans[:200]
                 )
-                block = header + head_text + outline_text
+                block = header + head_text + tail_text + outline_text
                 b_len = len(block.encode("utf-8"))
                 if b_len <= budget_left or not parts:
                     parts.append(block)
@@ -834,6 +865,71 @@ class ToolDispatcher:
 
         raise ValueError(f"Unknown vcs_inspect action: {action}")
 
+    def _state_inspect(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        kind = args.get("kind")
+        if kind == "jobs":
+            ws_filter = args.get("workspace")
+            if ws_filter:
+                ws_filter = self.registry.get(ws_filter).name
+            return _ok_json({"jobs": self.job_mgr.list_jobs(workspace=ws_filter)})
+        if kind == "job_log":
+            job_id = args.get("job_id")
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError("'job_id' is required for kind='job_log'")
+            return _ok_json(
+                self.job_mgr.get_status(
+                    job_id,
+                    offset_bytes=args.get("offset_bytes"),
+                    tail_lines=min(max(int(args.get("tail_lines", 80)), 1), 500),
+                )
+            )
+        ws = self.registry.get(args.get("workspace"))
+        if kind == "snapshots":
+            return _ok_json({"workspace": ws.name, "snapshots": ws.list_snapshots()})
+        if kind == "snapshot_diff":
+            return _ok_json(ws.diff_snapshot(args.get("snapshot_id")))
+        if kind == "memory":
+            return _ok_json({"workspace": ws.name, "mode": ws.mode, "memory": ws.read_memory()})
+        raise ValueError(f"Unknown state_inspect kind: {kind}")
+
+    def _run_preset_impl(self, args: Dict[str, Any], *, require_read_only: bool) -> Dict[str, Any]:
+        ws = self.registry.get(args.get("workspace"))
+        preset_name = args.get("preset")
+        if not isinstance(preset_name, str) or preset_name not in self.config.presets:
+            avail = _ro_presets(self.config) if require_read_only else _all_presets(self.config)
+            raise ValueError(f"Unknown preset '{preset_name}'. Available: {avail}")
+        preset = self.config.presets[preset_name]
+        if require_read_only and not preset.read_only:
+            raise ValueError(
+                f"Preset '{preset_name}' is not marked read_only; run it via job_run(action='run', preset='{preset_name}')."
+            )
+        subpath = args.get("subpath", ".")
+        cwd = ws.resolve(subpath, allow_root=True)
+        if not os.path.isdir(cwd):
+            raise ValueError(f"Not a directory: {subpath}")
+
+        argv = list(preset.argv)
+        extra_args = args.get("extra_args")
+        if extra_args is not None:
+            if not preset.allow_extra_args:
+                raise ValueError(f"Preset '{preset_name}' does not allow extra_args")
+            if not isinstance(extra_args, list) or not all(isinstance(x, str) for x in extra_args):
+                raise ValueError("'extra_args' must be an array of strings")
+            argv.extend(extra_args)
+
+        req_timeout = args.get("timeout_s")
+        timeout_s = float(min(int(req_timeout), preset.timeout_s)) if req_timeout is not None else float(preset.timeout_s)
+        res = self.sync_mgr.run(argv, cwd, timeout_s)
+        self.registry.record_ledger(
+            ws.name,
+            "check_run" if require_read_only else "job_run",
+            {"preset": preset_name, "exit_code": res["exit_code"], "elapsed_ms": res["elapsed_ms"]},
+        )
+        return _ok_json({"workspace": ws.name, "preset": preset_name, "argv": argv, "subpath": subpath, **res})
+
+    def _check_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return self._run_preset_impl(args, require_read_only=True)
+
     def _file_apply(self, args: Dict[str, Any]) -> Dict[str, Any]:
         ws = self.registry.get(args.get("workspace"))
         dry_run = bool(args.get("dry_run", False))
@@ -853,7 +949,7 @@ class ToolDispatcher:
             elif verify_arg in self.config.presets:
                 verify_preset_name = verify_arg
             else:
-                raise ValueError(f"Unknown verify preset '{verify_arg}'. Use 'auto' or: {sorted(self.config.presets.keys())}")
+                raise ValueError(f"Unknown verify preset '{verify_arg}'. Use 'auto' or: {_all_presets(self.config)}")
 
         original_bytes: Dict[str, Optional[bytes]] = {}
         working_text: Dict[str, Optional[str]] = {}
@@ -907,12 +1003,12 @@ class ToolDispatcher:
                 cur = working_text[abs_p]
                 found = cur.count(old_str)
                 if found != expect:
+                    hint = _closest_match_hint(cur, old_str) if found == 0 else ""
                     raise ValueError(
-                        f"Edit #{idx} ({rel_p}): expected {expect} occurrence(s), found {found}. Zero files modified."
+                        f"Edit #{idx} ({rel_p}): expected {expect} occurrence(s), found {found}. Zero files modified.{hint}"
                     )
                 working_text[abs_p] = cur.replace(old_str, new_str)
 
-        # Compute unified diffs first
         diffs: Dict[str, str] = {}
         for abs_p, final_text in working_text.items():
             rel_p = rel_map[abs_p]
@@ -976,13 +1072,9 @@ class ToolDispatcher:
 
         return _ok_json(out)
 
-    def _snapshot_manage(self, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _snapshot_restore(self, args: Dict[str, Any]) -> Dict[str, Any]:
         ws = self.registry.get(args.get("workspace"))
         action = args.get("action")
-        if action == "list":
-            return _ok_json({"workspace": ws.name, "snapshots": ws.list_snapshots()})
-        if action == "diff":
-            return _ok_json(ws.diff_snapshot(args.get("snapshot_id")))
         if action == "restore":
             res = ws.restore_snapshot(args.get("snapshot_id"))
             self.registry.record_ledger(ws.name, "snapshot_restore", {"snapshot_id": res["snapshot_id"]})
@@ -991,57 +1083,12 @@ class ToolDispatcher:
             res = ws.prune_snapshots(int(args.get("keep_last", 5)))
             self.registry.record_ledger(ws.name, "snapshot_prune", {"pruned_count": res["pruned_count"]})
             return _ok_json(res)
-        raise ValueError(f"Unknown snapshot_manage action: {action}")
+        raise ValueError(f"Unknown snapshot_restore action: {action}")
 
-    def _preset_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        ws = self.registry.get(args.get("workspace"))
-        preset_name = args.get("preset")
-        if not isinstance(preset_name, str) or preset_name not in self.config.presets:
-            raise ValueError(f"Unknown preset '{preset_name}'. Available: {sorted(self.config.presets.keys())}")
-        preset = self.config.presets[preset_name]
-        subpath = args.get("subpath", ".")
-        cwd = ws.resolve(subpath, allow_root=True)
-        if not os.path.isdir(cwd):
-            raise ValueError(f"Not a directory: {subpath}")
-
-        argv = list(preset.argv)
-        extra_args = args.get("extra_args")
-        if extra_args is not None:
-            if not preset.allow_extra_args:
-                raise ValueError(f"Preset '{preset_name}' does not allow extra_args")
-            if not isinstance(extra_args, list) or not all(isinstance(x, str) for x in extra_args):
-                raise ValueError("'extra_args' must be an array of strings")
-            argv.extend(extra_args)
-
-        req_timeout = args.get("timeout_s")
-        timeout_s = float(min(int(req_timeout), preset.timeout_s)) if req_timeout is not None else float(preset.timeout_s)
-        res = self.sync_mgr.run(argv, cwd, timeout_s)
-        self.registry.record_ledger(
-            ws.name,
-            "preset_run",
-            {"preset": preset_name, "exit_code": res["exit_code"], "elapsed_ms": res["elapsed_ms"]},
-        )
-        return _ok_json({"workspace": ws.name, "preset": preset_name, "argv": argv, "subpath": subpath, **res})
-
-    def _job_control(self, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _job_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = args.get("action")
-        if action == "list":
-            ws_filter = args.get("workspace")
-            if ws_filter:
-                ws_filter = self.registry.get(ws_filter).name
-            return _ok_json({"jobs": self.job_mgr.list_jobs(workspace=ws_filter)})
-
-        if action == "status":
-            job_id = args.get("job_id")
-            if not isinstance(job_id, str) or not job_id:
-                raise ValueError("'job_id' is required for action='status'")
-            return _ok_json(
-                self.job_mgr.get_status(
-                    job_id,
-                    offset_bytes=args.get("offset_bytes"),
-                    tail_lines=min(max(int(args.get("tail_lines", 80)), 1), 500),
-                )
-            )
+        if action == "run":
+            return self._run_preset_impl(args, require_read_only=False)
 
         if action == "stop":
             job_id = args.get("job_id")
@@ -1065,7 +1112,7 @@ class ToolDispatcher:
 
             if preset_name:
                 if preset_name not in self.config.presets:
-                    raise ValueError(f"Unknown preset '{preset_name}'. Available: {sorted(self.config.presets.keys())}")
+                    raise ValueError(f"Unknown preset '{preset_name}'. Available: {_all_presets(self.config)}")
                 preset = self.config.presets[preset_name]
                 argv = list(preset.argv)
                 extra_args = args.get("extra_args")
@@ -1077,7 +1124,7 @@ class ToolDispatcher:
             elif command:
                 if not self.config.enable_shell:
                     raise ValueError("Starting arbitrary bash jobs requires shell_run to be enabled (--enable-shell).")
-                ws.require_writable("job_control(start:bash)")
+                ws.require_writable("job_run(start:bash)")
                 if not isinstance(command, str) or not command.strip():
                     raise ValueError("'command' must be a non-empty string")
                 argv = ["/bin/bash", "-lc", command]
@@ -1089,7 +1136,7 @@ class ToolDispatcher:
             self.registry.record_ledger(ws.name, "job_start", {"job_id": started["job_id"], "label": label})
             return _ok_json(started)
 
-        raise ValueError(f"Unknown job_control action: {action}")
+        raise ValueError(f"Unknown job_run action: {action}")
 
     def _local_probe(self, args: Dict[str, Any]) -> Dict[str, Any]:
         mode = str(args.get("mode", "http"))

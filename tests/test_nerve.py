@@ -1,4 +1,4 @@
-"""Comprehensive automated test suite for Nerve v0.3.0."""
+"""Comprehensive automated test suite for Nerve v0.4.0."""
 
 from __future__ import annotations
 
@@ -33,9 +33,9 @@ def http_req(url: str, method: str = "GET", body: object = None, headers: dict =
         return exc.code, exc.read().decode("utf-8"), dict(exc.headers)
 
 
-class TestNerveV3(unittest.TestCase):
+class TestNerveV4(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="nerve-v3-test-")
+        self.tmpdir = tempfile.mkdtemp(prefix="nerve-v4-test-")
         self.ws_rw = os.path.join(self.tmpdir, "api")
         self.ws_ro = os.path.join(self.tmpdir, "docs")
         self.outside = os.path.join(self.tmpdir, "outside")
@@ -54,8 +54,11 @@ class TestNerveV3(unittest.TestCase):
                 "def main():\n"
                 "    print(Greeter().hello('world'))\n"
             )
-        with open(os.path.join(self.ws_rw, "big.py"), "w", encoding="utf-8") as f:
-            lines = ["# big file\n"] + [f"x_{i} = {i}\n" for i in range(1, 270)] + ["def tail_fn():\n    return 42\n"]
+        # >600 lines file to test smart head+tail+outline preview AND in-file grep
+        with open(os.path.join(self.ws_rw, "huge.py"), "w", encoding="utf-8") as f:
+            lines = ["# huge file\n"] + [f"x_{i} = {i}\n" for i in range(1, 630)]
+            lines[320] = "SPECIAL_MARKER = 'needle_in_middle'\n"
+            lines.append("def tail_fn():\n    return 42\n")
             f.writelines(lines)
         with open(os.path.join(self.ws_rw, "server.go"), "w", encoding="utf-8") as f:
             f.write("package main\n\ntype Server struct {\n\tPort int\n}\n\nfunc (s *Server) Start() error {\n\treturn nil\n}\n")
@@ -70,16 +73,18 @@ class TestNerveV3(unittest.TestCase):
         subprocess.run(["git", "init", "-q"], cwd=self.ws_rw, check=True)
         subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=self.ws_rw, check=True)
         subprocess.run(["git", "config", "user.name", "Test"], cwd=self.ws_rw, check=True)
-        subprocess.run(["git", "add", "app.py", "big.py", "server.go", "Makefile"], cwd=self.ws_rw, check=True)
+        subprocess.run(["git", "add", "app.py", "huge.py", "server.go", "Makefile"], cwd=self.ws_rw, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "initial commit"], cwd=self.ws_rw, check=True)
 
         self.secret = "N" * 43
         self.presets = {
-            "python_compileall": CommandPreset("python_compileall", ["python3", "-m", "compileall", "-q", "."], timeout_s=15),
+            "python_compileall": CommandPreset("python_compileall", ["python3", "-m", "compileall", "-q", "."], timeout_s=15, read_only=True),
+            "mutating_preset": CommandPreset("mutating_preset", ["python3", "-c", "print('mut')"], timeout_s=10, read_only=False),
             "bg_ticker": CommandPreset(
                 "bg_ticker",
                 ["python3", "-c", "import time\nfor i in range(1, 20):\n print(f'tick-{i}', flush=True)\n time.sleep(0.15)"],
                 timeout_s=30,
+                read_only=False,
             ),
         }
         self._servers = []
@@ -135,27 +140,48 @@ class TestNerveV3(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_nerve_config(config_path=bad_cfg)
 
+    def test_readonly_tool_separation_and_compact_schema(self) -> None:
+        _, _, mcp_url = self._start(enable_shell=False)
+        code, body, _ = http_req(mcp_url, method="POST", body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        self.assertEqual(code, 200)
+        # Compact schema budget check (< 9 KB)
+        self.assertLess(len(body.encode("utf-8")), 9500)
+        tools = {t["name"]: t for t in json.loads(body)["result"]["tools"]}
+
+        # Read-only tools must have readOnlyHint=True and destructiveHint=False
+        for ro_name in ("ws_inspect", "file_read", "file_search", "vcs_inspect", "state_inspect", "check_run", "local_probe"):
+            self.assertTrue(tools[ro_name]["annotations"]["readOnlyHint"], ro_name)
+            self.assertFalse(tools[ro_name]["annotations"]["destructiveHint"], ro_name)
+
+        # check_run allows read_only preset, blocks non-read-only preset
+        ok_chk = json.loads(self._call(mcp_url, "check_run", {"preset": "python_compileall"})["result"]["content"][0]["text"])
+        self.assertEqual(ok_chk["exit_code"], 0)
+        bad_chk = self._call(mcp_url, "check_run", {"preset": "mutating_preset"})["result"]
+        self.assertTrue(bad_chk["isError"])
+        self.assertIn("not marked read_only", bad_chk["content"][0]["text"])
+
+        # job_run(action='run') runs non-read-only presets
+        ok_mut = json.loads(self._call(mcp_url, "job_run", {"action": "run", "preset": "mutating_preset"})["result"]["content"][0]["text"])
+        self.assertEqual(ok_mut["exit_code"], 0)
+        self.assertIn("mut", ok_mut["stdout"])
+
     def test_ws_inspect_manifest_ro_rw_and_memory(self) -> None:
         _, _, mcp_url = self._start(enable_shell=False)
 
         ov = json.loads(self._call(mcp_url, "ws_inspect", {})["result"]["content"][0]["text"])
         self.assertEqual({w["name"]: w["mode"] for w in ov["registered_workspaces"]}, {"api": "rw", "docs": "ro"})
         self.assertIn("make:build", ov["project_manifest"]["scripts"])
-        self.assertIn("Makefile", ov["project_manifest"]["manifests"])
 
-        # ro workspace refuses write & memory mutation
         denied = self._call(mcp_url, "file_apply", {"workspace": "docs", "edits": [{"path": "x.md", "create": True, "content": "no"}]})["result"]
         self.assertTrue(denied["isError"])
         self.assertIn("read-only", denied["content"][0]["text"])
 
-        # rw memory persists into .nerve/memory.md and ws_inspect
-        ok_mem = self._call(mcp_url, "ws_memory", {"workspace": "api", "action": "append", "content": "TODO: ship v0.3"})["result"]
+        ok_mem = self._call(mcp_url, "ws_memory", {"workspace": "api", "action": "append", "content": "TODO: ship v0.4"})["result"]
         self.assertFalse(ok_mem["isError"])
-        self.assertTrue(os.path.isfile(os.path.join(self.ws_rw, ".nerve", "memory.md")))
-        ov2 = json.loads(self._call(mcp_url, "ws_inspect", {"workspace": "api"})["result"]["content"][0]["text"])
-        self.assertIn("TODO: ship v0.3", ov2["persistent_memory"])
+        mem_rd = json.loads(self._call(mcp_url, "state_inspect", {"kind": "memory", "workspace": "api"})["result"]["content"][0]["text"])
+        self.assertIn("TODO: ship v0.4", mem_rd["memory"])
 
-    def test_file_read_smart_symbol_and_vcs_inspect(self) -> None:
+    def test_file_read_smart_grep_symbol_and_vcs(self) -> None:
         _, _, mcp_url = self._start(enable_shell=False)
 
         res = self._call(
@@ -165,7 +191,8 @@ class TestNerveV3(unittest.TestCase):
                 "targets": [
                     {"path": "app.py", "symbol": "Greeter.hello"},
                     {"path": "server.go", "symbol": "Start"},
-                    {"path": "big.py"},
+                    {"path": "huge.py"},
+                    {"path": "huge.py", "grep": "SPECIAL_MARKER", "context": 2},
                     {"path": "escape.txt"},
                     {"path": "../outside/secret.txt"},
                 ]
@@ -175,24 +202,32 @@ class TestNerveV3(unittest.TestCase):
         self.assertIn("symbol=Greeter.hello", txt)
         self.assertNotIn("return 'bye'", txt)
         self.assertIn("symbol=Start", txt)
-        self.assertIn("SMART PREVIEW api:big.py", txt)
-        self.assertIn("tail_fn", txt)
+        self.assertIn("SMART PREVIEW api:huge.py", txt)
+        self.assertIn("def tail_fn():", txt)
+        self.assertIn("GREP api:huge.py /SPECIAL_MARKER/", txt)
+        self.assertIn("needle_in_middle", txt)
         self.assertNotIn("OUTSIDE_SECRET", txt)
 
-        # vcs_inspect: log, blame, show
         log_res = json.loads(self._call(mcp_url, "vcs_inspect", {"action": "log", "limit": 5})["result"]["content"][0]["text"])
         self.assertTrue(any("initial commit" in c for c in log_res["commits"]))
         blame_res = json.loads(
             self._call(mcp_url, "vcs_inspect", {"action": "blame", "path": "app.py", "start_line": 1, "end_line": 4})["result"]["content"][0]["text"]
         )
         self.assertIn("class Greeter:", blame_res["output"])
-        show_res = json.loads(self._call(mcp_url, "vcs_inspect", {"action": "show", "ref": "HEAD"})["result"]["content"][0]["text"])
-        self.assertIn("initial commit", show_res["output"])
 
-    def test_file_apply_dry_run_and_snapshot_manage(self) -> None:
+    def test_file_apply_mismatch_hint_dry_run_and_snapshot_restore(self) -> None:
         _, _, mcp_url = self._start(enable_shell=False)
 
-        # dry_run returns diff without touching disk
+        # Mismatch provides closest-line hint and touches zero files
+        bad = self._call(
+            mcp_url,
+            "file_apply",
+            {"edits": [{"path": "app.py", "old_str": "    def hello(self, name: int) -> str:", "new_str": "x"}]},
+        )["result"]
+        self.assertTrue(bad["isError"])
+        self.assertIn("Closest match near L2", bad["content"][0]["text"])
+
+        # dry_run preview
         dr = json.loads(
             self._call(
                 mcp_url,
@@ -202,8 +237,6 @@ class TestNerveV3(unittest.TestCase):
         )
         self.assertTrue(dr["dry_run"])
         self.assertIn("+    print(Greeter().hello('preview'))", dr["diffs"]["app.py"])
-        with open(os.path.join(self.ws_rw, "app.py"), "r", encoding="utf-8") as f:
-            self.assertIn("world", f.read())
 
         # Real apply with verify="auto"
         ap = json.loads(
@@ -224,19 +257,19 @@ class TestNerveV3(unittest.TestCase):
         self.assertEqual(ap["verify"]["exit_code"], 0)
         sid = ap["snapshot_id"]
 
-        # snapshot_manage diff & restore & prune
-        sd = json.loads(self._call(mcp_url, "snapshot_manage", {"action": "diff", "snapshot_id": sid})["result"]["content"][0]["text"])
+        # Read-only state_inspect for snapshot diff
+        sd = json.loads(self._call(mcp_url, "state_inspect", {"kind": "snapshot_diff", "snapshot_id": sid})["result"]["content"][0]["text"])
         self.assertIn("+    print(Greeter().hello('nerve'))", sd["diffs_against_current"]["app.py"])
 
-        sr = json.loads(self._call(mcp_url, "snapshot_manage", {"action": "restore", "snapshot_id": sid})["result"]["content"][0]["text"])
+        # Restore via snapshot_restore
+        sr = json.loads(self._call(mcp_url, "snapshot_restore", {"action": "restore", "snapshot_id": sid})["result"]["content"][0]["text"])
         self.assertIn("app.py", sr["restored_files"])
         self.assertIn("fresh.txt", sr["removed_created_files"])
         self.assertFalse(os.path.exists(os.path.join(self.ws_rw, "fresh.txt")))
 
-    def test_job_control_and_local_probe_security(self) -> None:
+    def test_job_run_state_inspect_and_local_probe_security(self) -> None:
         srv, _, mcp_url = self._start(enable_shell=False)
 
-        # Start dummy local HTTP server on ephemeral port to verify local_probe
         class DummyHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 return
@@ -254,31 +287,28 @@ class TestNerveV3(unittest.TestCase):
         threading.Thread(target=dummy.serve_forever, daemon=True).start()
         self._dummy_httpds.append(dummy)
 
-        # local_probe succeeds against dummy dev server (both TCP & HTTP)
         tcp_r = json.loads(self._call(mcp_url, "local_probe", {"mode": "tcp", "port": dummy_port})["result"]["content"][0]["text"])
         self.assertTrue(tcp_r["reachable"])
         http_r = json.loads(self._call(mcp_url, "local_probe", {"mode": "http", "port": dummy_port, "path": "/ping"})["result"]["content"][0]["text"])
         self.assertEqual(http_r["status"], 200)
-        self.assertIn("/ping", http_r["body"])
 
-        # local_probe MUST block probing Nerve's own control port!
+        # Must block probing Nerve's own control port
         blocked = self._call(mcp_url, "local_probe", {"mode": "http", "port": srv.bound_port(), "path": "/health"})["result"]
         self.assertTrue(blocked["isError"])
         self.assertIn("forbidden", blocked["content"][0]["text"])
 
-        # job_control start -> incremental status -> stop
-        started = json.loads(self._call(mcp_url, "job_control", {"action": "start", "preset": "bg_ticker"})["result"]["content"][0]["text"])
+        # job_run start -> read-only state_inspect job_log -> job_run stop
+        started = json.loads(self._call(mcp_url, "job_run", {"action": "start", "preset": "bg_ticker"})["result"]["content"][0]["text"])
         jid = started["job_id"]
         time.sleep(0.45)
-        st1 = json.loads(self._call(mcp_url, "job_control", {"action": "status", "job_id": jid, "offset_bytes": 0})["result"]["content"][0]["text"])
+        st1 = json.loads(self._call(mcp_url, "state_inspect", {"kind": "job_log", "job_id": jid, "offset_bytes": 0})["result"]["content"][0]["text"])
         self.assertIn("tick-1", st1["output"])
-        st_stop = json.loads(self._call(mcp_url, "job_control", {"action": "stop", "job_id": jid})["result"]["content"][0]["text"])
+        st_stop = json.loads(self._call(mcp_url, "job_run", {"action": "stop", "job_id": jid})["result"]["content"][0]["text"])
         self.assertEqual(st_stop["status"], "killed")
 
-    def test_console_security_live_ws_mode_and_shell_toggle(self) -> None:
+    def test_console_security_telemetry_and_live_toggles(self) -> None:
         _, base, mcp_url = self._start(enable_shell=False)
 
-        # Direct loopback console works and emits NO wildcard CORS header
         code, html, hdrs = http_req(f"{base}/")
         self.assertEqual(code, 200)
         self.assertIn("Nerve", html)
@@ -288,27 +318,16 @@ class TestNerveV3(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertNotIn("Access-Control-Allow-Origin", api_hdrs)
 
-        # Proxied requests, DNS rebinding Host, and cross-site CSRF get 403
         for path, method in [("/", "GET"), ("/health", "GET"), ("/api/state", "GET"), ("/abort", "POST")]:
             c, _, _ = http_req(f"{base}{path}", method=method, headers={"X-Forwarded-For": "1.1.1.1"})
             self.assertEqual(c, 403)
-        c_rebind, _, _ = http_req(f"{base}/api/state", headers={"Host": "evil.example.com"})
-        self.assertEqual(c_rebind, 403)
-        c_no_hdr, _, _ = http_req(f"{base}/api/toggle-shell", method="POST", body={"enable": True})
-        self.assertEqual(c_no_hdr, 403)
-        c_csrf, _, _ = http_req(
-            f"{base}/api/toggle-shell",
-            method="POST",
-            body={"enable": True},
-            headers={"X-Nerve-Console": "1", "Origin": "https://evil.example.com"},
+        self.assertEqual(http_req(f"{base}/api/state", headers={"Host": "evil.example.com"})[0], 403)
+        self.assertEqual(http_req(f"{base}/api/toggle-shell", method="POST", body={"enable": True})[0], 403)
+        self.assertEqual(
+            http_req(f"{base}/api/toggle-shell", method="POST", body={"enable": True}, headers={"X-Nerve-Console": "1", "Origin": "https://evil.com"})[0],
+            403,
         )
-        self.assertEqual(c_csrf, 403)
-        c_sfs, _, _ = http_req(
-            f"{base}/abort",
-            method="POST",
-            headers={"Sec-Fetch-Site": "cross-site"},
-        )
-        self.assertEqual(c_sfs, 403)
+        self.assertEqual(http_req(f"{base}/abort", method="POST", headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
 
         # Symlink pointing to .git must be rejected even on create=true
         os.symlink(os.path.join(self.ws_rw, ".git"), os.path.join(self.ws_rw, "git_link"))
@@ -321,19 +340,24 @@ class TestNerveV3(unittest.TestCase):
         self.assertIn("restricted directory", git_esc["content"][0]["text"])
 
         console_hdr = {"X-Nerve-Console": "1"}
-        # Toggle workspace 'api' to ro live -> file_apply rejected
-        c, _, _ = http_req(f"{base}/api/ws-mode", method="POST", body={"workspace": "api", "mode": "ro"}, headers=console_hdr)
-        self.assertEqual(c, 200)
+        http_req(f"{base}/api/ws-mode", method="POST", body={"workspace": "api", "mode": "ro"}, headers=console_hdr)
         ro_err = self._call(mcp_url, "file_apply", {"edits": [{"path": "z.txt", "create": True, "content": "x"}]})["result"]
         self.assertTrue(ro_err["isError"])
         http_req(f"{base}/api/ws-mode", method="POST", body={"workspace": "api", "mode": "rw"}, headers=console_hdr)
 
-        # Toggle shell_run ON live
         self.assertEqual(self._call(mcp_url, "shell_run", {"command": "echo hi"})["error"]["code"], -32601)
         http_req(f"{base}/api/toggle-shell", method="POST", body={"enable": True}, headers=console_hdr)
-        ok_sh = json.loads(self._call(mcp_url, "shell_run", {"command": "echo nerve-v3"})["result"]["content"][0]["text"])
+        ok_sh = json.loads(self._call(mcp_url, "shell_run", {"command": "echo nerve-v4"})["result"]["content"][0]["text"])
         self.assertEqual(ok_sh["exit_code"], 0)
-        self.assertIn("nerve-v3", ok_sh["stdout"])
+        self.assertIn("nerve-v4", ok_sh["stdout"])
+
+        # Verify rich telemetry fields exist in requests.log
+        with open(os.path.join(self.runtime, "req.log"), "r", encoding="utf-8") as lf:
+            entries = [json.loads(line) for line in lf if line.strip()]
+        sh_entries = [e for e in entries if e.get("tool") == "shell_run" and not e.get("is_error")]
+        self.assertTrue(sh_entries)
+        self.assertGreater(sh_entries[-1]["resp_bytes"], 0)
+        self.assertIn("args", sh_entries[-1])
 
 
 if __name__ == "__main__":

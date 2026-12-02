@@ -16,7 +16,7 @@ from . import __version__
 from .config import NerveConfig
 from .console_ui import CONSOLE_HTML
 from .jobs import JobManager, SyncProcessManager
-from .tools import ToolDispatcher, build_server_instructions, get_tool_definitions
+from .tools import ToolDispatcher, build_server_instructions, get_tool_definitions, summarize_tool_args
 from .workspace import WorkspaceRegistry
 
 SUPPORTED_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26"}
@@ -429,20 +429,37 @@ class NerveServer:
                     if method == "tools/call" and isinstance(payload.get("params"), dict)
                     else None
                 )
+                tool_args_summary = (
+                    summarize_tool_args(tool_name, payload.get("params", {}).get("arguments"))
+                    if tool_name
+                    else None
+                )
                 resp = srv.handle_jsonrpc(payload)
                 elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
-                srv.log_event(
-                    {
-                        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                        "path": "/mcp/<redacted>",
-                        "ua": ua,
-                        "method": method,
-                        "tool": tool_name,
-                        "status": 202 if resp is None else 200,
-                        "elapsed_ms": elapsed_ms,
-                    }
-                )
+                is_err = False
+                resp_bytes = 0
+                if resp is not None:
+                    resp_bytes = len(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+                    if "error" in resp:
+                        is_err = True
+                    elif isinstance(resp.get("result"), dict) and resp["result"].get("isError"):
+                        is_err = True
+
+                log_rec: Dict[str, Any] = {
+                    "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "path": "/mcp/<redacted>",
+                    "ua": ua,
+                    "method": method,
+                    "tool": tool_name,
+                    "status": 202 if resp is None else 200,
+                    "is_error": is_err,
+                    "resp_bytes": resp_bytes,
+                    "elapsed_ms": elapsed_ms,
+                }
+                if tool_args_summary:
+                    log_rec["args"] = tool_args_summary
+                srv.log_event(log_rec)
 
                 if resp is None:
                     self._send_empty(202, cors=True)

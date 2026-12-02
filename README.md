@@ -47,20 +47,23 @@ flowchart LR
 
 ---
 
-## 工具清单（默认安全模式 10 个，开启 `--enable-shell` 后 11 个）
+## 工具清单（默认安全模式 11 个，开启 `--enable-shell` 后 12 个）
+
+> **零多余弹窗设计**：所有只读查询、单测/语法检查、后台日志拉取与快照对比均拆分为独立 `readOnlyHint: true` 工具，只有真正写入/改状态的操作才会触发 Gemini 原生 **Allow / Deny** 确认卡片。
 
 | 工具名 | 安全注解 | 功能说明 |
 |---|---|---|
 | `ws_inspect` | `readOnlyHint` | 列出所有工作区、目录树、自动检测的技术栈/脚本、Git 状态、持久化记忆、运行中任务与检查点 |
-| `ws_memory` | `destructiveHint: false` | 读取 / 追加 / 替换工作区持久化记忆（`.nerve/memory.md`） |
-| `file_read` | `readOnlyHint` | 单次最多 8 目标：`symbol` 符号直读 / `outline_only` / 大文件智能摘要 / 行区间（96 KiB 预算 + 续读提示） |
+| `file_read` | `readOnlyHint` | 单次最多 8 目标：`symbol` 符号直读 / `grep` 文件内正则片段抽取 / `outline_only` / `<=600` 行直读（超长返回头+尾+大纲） |
 | `file_search` | `readOnlyHint` | 正则/字面量全文搜索（跳过二进制与构建目录），附上下文行 |
 | `vcs_inspect` | `readOnlyHint` | 只读 Git 审计：`diff` / `log` / `blame` / `show` |
+| `state_inspect` | `readOnlyHint` | 只读查状态：**0 弹窗**拉取后台任务列表、`job_log`（增量 `offset_bytes`）、快照列表、`snapshot_diff` 与工作区记忆 |
+| `check_run` | `readOnlyHint` | **0 弹窗**执行 `read_only: true` 白名单检查/测试预设（`python_unittest`、`pytest`、`go_test`、`cargo_check`、`git_status` 等） |
 | `local_probe` | `readOnlyHint` | 严格 `127.0.0.1` 的 HTTP/TCP 探活（禁止外部 Host、重定向及 Nerve 自身端口） |
-| `file_apply` | `destructiveHint` | 原子多文件编辑/新建/删除 + `dry_run` 预览 + `.nerve/snapshots/` 自动备份 + `verify="auto"` |
-| `snapshot_manage` | `destructiveHint` | 检查点管理：`list` / `diff` / `restore` / `prune` |
-| `preset_run` | `destructiveHint` | 无 Shell 白名单命令执行（`execve` 直接传参，配置在 `nerve.json`） |
-| `job_control` | `destructiveHint` | 异步后台任务：`start` / `list` / `status`（支持 `offset_bytes` 增量日志）/ `stop` |
+| `ws_memory` | `destructiveHint: false` | 读取 / 追加 / 替换工作区持久化记忆（`.nerve/memory.md`） |
+| `file_apply` | `destructiveHint` | 原子多文件编辑/新建/删除 + `dry_run` 预览 + `.nerve/snapshots/` 自动备份 + `verify="auto"`（有 `tests/` 自动跑单测）+ 失配最近行提示 |
+| `snapshot_restore` | `destructiveHint` | 检查点恢复或清理：`restore` / `prune` |
+| `job_run` | `destructiveHint` | 执行同步预设（`run`）或启停异步后台任务（`start` / `stop`） |
 | `shell_run` | `destructiveHint` | **默认隐藏且拒绝（`-32601`）**：加 `--enable-shell` 或在控制台开启后开放原生 Linux `/bin/bash -lc` |
 
 ---

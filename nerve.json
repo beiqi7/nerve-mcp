@@ -7,49 +7,57 @@
       "argv": ["git", "status", "--short", "--branch"],
       "description": "Show git branch and short status",
       "timeout_s": 10,
-      "allow_extra_args": false
+      "allow_extra_args": false,
+      "read_only": true
     },
     "git_log": {
       "argv": ["git", "log", "-n", "15", "--oneline", "--decorate"],
       "description": "Show last 15 commits",
       "timeout_s": 10,
-      "allow_extra_args": false
+      "allow_extra_args": false,
+      "read_only": true
     },
     "python_compileall": {
       "argv": ["python3", "-m", "compileall", "-q", "."],
       "description": "Syntax-check all Python files",
       "timeout_s": 30,
-      "allow_extra_args": false
+      "allow_extra_args": false,
+      "read_only": true
     },
     "pytest": {
       "argv": ["python3", "-m", "pytest", "-q"],
       "description": "Run pytest suite",
       "timeout_s": 120,
-      "allow_extra_args": true
+      "allow_extra_args": true,
+      "read_only": true
     },
     "python_unittest": {
       "argv": ["python3", "-m", "unittest", "discover", "-v"],
       "description": "Run Python unittest discovery",
       "timeout_s": 120,
-      "allow_extra_args": true
+      "allow_extra_args": true,
+      "read_only": true
     },
     "go_test": {
       "argv": ["go", "test", "./..."],
       "description": "Run Go tests",
       "timeout_s": 120,
-      "allow_extra_args": true
+      "allow_extra_args": true,
+      "read_only": true
     },
     "npm_test": {
       "argv": ["npm", "test"],
       "description": "Run npm test",
       "timeout_s": 120,
-      "allow_extra_args": false
+      "allow_extra_args": false,
+      "read_only": false
     },
     "cargo_check": {
       "argv": ["cargo", "check"],
       "description": "Run cargo check",
       "timeout_s": 120,
-      "allow_extra_args": false
+      "allow_extra_args": false,
+      "read_only": true
     }
   }
 }
