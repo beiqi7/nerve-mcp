@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Nerve CLI: Linux-native multi-workspace Streamable HTTP MCP gateway for Gemini Web."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from nerve_core import DEFAULT_PORT, __version__
+from nerve_core.config import DEFAULT_PRESETS, load_nerve_config
+from nerve_core.server import NerveServer
+
+
+def _load_raw_config(path: str) -> dict:
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {
+        "default_workspace": "",
+        "allow_shell_run": False,
+        "workspaces": {},
+        "presets": DEFAULT_PRESETS,
+    }
+
+
+def _save_raw_config(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    cfg = load_nerve_config(
+        config_path=args.config if (args.config and os.path.isfile(args.config)) else None,
+        cli_roots=args.root,
+        host=args.host,
+        port=args.port,
+        key_file=args.key_file,
+        enable_shell_flag=args.enable_shell,
+        max_read_bytes=args.max_read_bytes,
+        runtime_dir=args.runtime_dir,
+        log_file=args.log_file,
+    )
+    server = NerveServer(cfg)
+    server.serve_forever()
+
+
+def cmd_workspace(args: argparse.Namespace) -> None:
+    data = _load_raw_config(args.config)
+    wss = data.setdefault("workspaces", {})
+
+    if args.ws_action == "list":
+        if not wss:
+            print("No workspaces registered in", args.config)
+            return
+        default_ws = data.get("default_workspace", "")
+        for name, item in wss.items():
+            mark = "*" if name == default_ws else " "
+            print(f"{mark} {name:16s} [{item.get('mode', 'rw')}]  {item.get('root')}  {item.get('description', '')}")
+        return
+
+    if args.ws_action == "add":
+        real_path = os.path.realpath(args.path)
+        if not os.path.isdir(real_path):
+            print(f"Error: directory does not exist: {args.path}", file=sys.stderr)
+            sys.exit(1)
+        wss[args.name] = {
+            "root": real_path,
+            "mode": args.mode,
+            "description": args.desc or "",
+        }
+        if args.default or not data.get("default_workspace"):
+            data["default_workspace"] = args.name
+        _save_raw_config(args.config, data)
+        print(f"Registered workspace '{args.name}' [{args.mode}] -> {real_path}")
+        return
+
+    if args.ws_action == "remove":
+        if args.name not in wss:
+            print(f"Error: workspace '{args.name}' not found.", file=sys.stderr)
+            sys.exit(1)
+        del wss[args.name]
+        if data.get("default_workspace") == args.name:
+            data["default_workspace"] = next(iter(wss.keys()), "")
+        _save_raw_config(args.config, data)
+        print(f"Removed workspace '{args.name}'.")
+        return
+
+
+def cmd_rotate_key(args: argparse.Namespace) -> None:
+    key_path = os.path.abspath(args.key_file)
+    os.makedirs(os.path.dirname(key_path) or ".", exist_ok=True)
+    new_key = secrets.token_urlsafe(32)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(new_key + "\n")
+    print(f"Rotated 256-bit key in {key_path}. Restart Nerve to apply.")
+
+
+def main() -> None:
+    default_cfg = os.path.join(SCRIPT_DIR, "nerve.json")
+    default_runtime = os.path.join(SCRIPT_DIR, ".runtime")
+    default_key = os.path.join(default_runtime, "secret.key")
+    default_log = os.path.join(default_runtime, "requests.log")
+
+    parser = argparse.ArgumentParser(prog="nerve", description="Nerve — Linux MCP gateway for Gemini Apps Developer Mode.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Start the Nerve Streamable HTTP MCP gateway and local console.")
+    p_serve.add_argument("--config", default=default_cfg, help="Path to nerve.json (must live outside any workspace root).")
+    p_serve.add_argument(
+        "--root",
+        action="append",
+        help="Add workspace directly on CLI: [alias=]/path/to/dir[:ro|rw] (repeatable).",
+    )
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
+    p_serve.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Listen port (default: {DEFAULT_PORT}).")
+    p_serve.add_argument("--key-file", default=default_key, help="256-bit secret key file (auto-created 0600).")
+    p_serve.add_argument("--runtime-dir", default=default_runtime, help="Runtime directory for job logs and state.")
+    p_serve.add_argument("--log-file", default=default_log, help="Redacted JSONL telemetry log path.")
+    p_serve.add_argument("--enable-shell", action="store_true", help="Enable shell_run (CAUTION: not OS-sandboxed).")
+    p_serve.add_argument("--max-read-bytes", type=int, default=96 * 1024, help="Default read byte budget (default 98304).")
+    p_serve.set_defaults(func=cmd_serve)
+
+    p_ws = sub.add_parser("workspace", help="Manage registered workspaces in nerve.json.")
+    p_ws.add_argument("--config", default=default_cfg, help="Path to nerve.json.")
+    ws_sub = p_ws.add_subparsers(dest="ws_action", required=True)
+
+    ws_sub.add_parser("list", help="List registered workspaces.")
+
+    p_add = ws_sub.add_parser("add", help="Register a named workspace.")
+    p_add.add_argument("name", help="Short workspace alias (e.g. blog, api, bot).")
+    p_add.add_argument("path", help="Directory path on disk.")
+    p_add.add_argument("--mode", choices=["ro", "rw"], default="rw", help="Read-only (ro) or read-write (rw).")
+    p_add.add_argument("--desc", default="", help="Optional description.")
+    p_add.add_argument("--default", action="store_true", help="Set as default workspace.")
+
+    p_rm = ws_sub.add_parser("remove", help="Unregister a workspace alias.")
+    p_rm.add_argument("name", help="Workspace alias to remove.")
+    p_ws.set_defaults(func=cmd_workspace)
+
+    p_rot = sub.add_parser("rotate-key", help="Rotate the 256-bit MCP URL secret key.")
+    p_rot.add_argument("--key-file", default=default_key, help="Key file path.")
+    p_rot.set_defaults(func=cmd_rotate_key)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

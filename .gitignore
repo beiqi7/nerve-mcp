@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Nerve runtime, secrets, and local workspace metadata
+.runtime/
+.nerve/
+secret.key
+*.log
+
+# Local tunnel binaries
+cloudflared
+cloudflared-*
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
