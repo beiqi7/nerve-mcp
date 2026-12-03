@@ -29,21 +29,27 @@
       "description": "Run pytest suite",
       "timeout_s": 120,
       "allow_extra_args": true,
-      "read_only": true
+      "read_only": true,
+      "allowed_extra_flags": ["-k", "-x", "-q", "-v", "-l", "--lf", "--ff", "--maxfail"],
+      "value_flags": ["-k", "--maxfail"]
     },
     "python_unittest": {
       "argv": ["python3", "-m", "unittest", "discover", "-v"],
       "description": "Run Python unittest discovery",
       "timeout_s": 120,
       "allow_extra_args": true,
-      "read_only": true
+      "read_only": true,
+      "allowed_extra_flags": ["-k", "-v", "-f"],
+      "value_flags": ["-k"]
     },
     "go_test": {
       "argv": ["go", "test", "./..."],
       "description": "Run Go tests",
       "timeout_s": 120,
       "allow_extra_args": true,
-      "read_only": true
+      "read_only": true,
+      "allowed_extra_flags": ["-run", "-count", "-short", "-v", "-timeout"],
+      "value_flags": ["-run", "-count", "-timeout"]
     },
     "npm_test": {
       "argv": ["npm", "test"],

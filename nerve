@@ -48,6 +48,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         max_read_bytes=args.max_read_bytes,
         runtime_dir=args.runtime_dir,
         log_file=args.log_file,
+        probe_ports=args.probe_port,
     )
     server = NerveServer(cfg)
     server.serve_forever()
@@ -129,6 +130,13 @@ def main() -> None:
     p_serve.add_argument("--log-file", default=default_log, help="Redacted JSONL telemetry log path.")
     p_serve.add_argument("--enable-shell", action="store_true", help="Enable shell_run (CAUTION: not OS-sandboxed).")
     p_serve.add_argument("--max-read-bytes", type=int, default=96 * 1024, help="Default read byte budget (default 98304).")
+    p_serve.add_argument(
+        "--probe-port",
+        action="append",
+        type=int,
+        default=[],
+        help="Allow local_probe to reach this loopback port (repeatable; empty = any port except Nerve's own).",
+    )
     p_serve.set_defaults(func=cmd_serve)
 
     p_ws = sub.add_parser("workspace", help="Manage registered workspaces in nerve.json.")

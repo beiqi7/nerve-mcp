@@ -35,10 +35,33 @@ EXCLUDED_DIRS = frozenset(
 
 INTERNAL_DIR = ".nerve"
 MAX_MEMORY_BYTES = 32 * 1024
+MAX_TEXT_FILE_BYTES = 4 * 1024 * 1024
+SNAPSHOT_KEEP = 50
+SNAPSHOT_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}$")
 
 
 class SandboxError(ValueError):
-    """Raised on path traversal, symlink escape, or read-only violation."""
+    """Raised on path traversal, symlink escape, or access to internal directories."""
+
+
+class ReadOnlyError(SandboxError):
+    """Raised when a write is attempted in a read-only (mode=ro) workspace."""
+
+
+def read_file_bytes(abs_path: str) -> bytes:
+    size = os.path.getsize(abs_path)
+    if size > MAX_TEXT_FILE_BYTES:
+        raise ValueError(f"File too large ({size} bytes; limit {MAX_TEXT_FILE_BYTES} bytes)")
+    with open(abs_path, "rb") as f:
+        return f.read()
+
+
+def read_text_file(abs_path: str) -> str:
+    """Read a text file for display (size-capped, binary rejected, invalid UTF-8 replaced)."""
+    raw = read_file_bytes(abs_path)
+    if b"\x00" in raw[:4096]:
+        raise ValueError("Binary file skipped")
+    return raw.decode("utf-8", errors="replace")
 
 
 def detect_project_manifest(root: str) -> Dict[str, Any]:
@@ -115,7 +138,10 @@ class WorkspaceSandbox:
 
     def require_writable(self, op: str) -> None:
         if not self.is_writable:
-            raise SandboxError(f"Workspace '{self.name}' is read-only (mode=ro); operation '{op}' denied.")
+            raise ReadOnlyError(
+                f"Workspace '{self.name}' is read-only, so '{op}' was refused. "
+                "The user can switch it to read-write in the Nerve console."
+            )
 
     def resolve(self, rel_path: str, *, allow_root: bool = False, allow_missing: bool = False) -> str:
         if not isinstance(rel_path, str):
@@ -208,7 +234,7 @@ class WorkspaceSandbox:
             return f.read(MAX_MEMORY_BYTES)
 
     def write_memory(self, action: str, content: str) -> Dict[str, Any]:
-        self.require_writable("ws_memory")
+        self.require_writable(f"{action}_memory")
         if action == "append":
             existing = self.read_memory()
             ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -227,6 +253,37 @@ class WorkspaceSandbox:
         return {"workspace": self.name, "file": f"{INTERNAL_DIR}/memory.md", "bytes": len(encoded)}
 
     # --- Atomic Snapshots (.nerve/snapshots/) ---
+
+    def _snapshot_ids(self) -> List[str]:
+        """Snapshot ids, oldest first (ids start with a UTC timestamp)."""
+        try:
+            names = os.listdir(self.snapshots_dir)
+        except OSError:
+            return []
+        return sorted(n for n in names if os.path.isfile(os.path.join(self.snapshots_dir, n, "manifest.json")))
+
+    def snapshot_count(self) -> int:
+        return len(self._snapshot_ids())
+
+    def _snapshot_dir(self, snapshot_id: Optional[str]) -> str:
+        if not snapshot_id:
+            ids = self._snapshot_ids()
+            if not ids:
+                raise ValueError(f"No snapshots exist in workspace '{self.name}'.")
+            return os.path.join(self.snapshots_dir, ids[-1])
+        if not isinstance(snapshot_id, str) or not SNAPSHOT_ID_RE.match(snapshot_id):
+            raise ValueError(f"Invalid snapshot_id '{snapshot_id}'; expected an id like 20261203-031210-1a2b3c4d.")
+        snap_dir = os.path.join(self.snapshots_dir, snapshot_id)
+        if not os.path.isfile(os.path.join(snap_dir, "manifest.json")):
+            raise ValueError(
+                f"Snapshot '{snapshot_id}' not found in workspace '{self.name}'. Recent: {self._snapshot_ids()[-5:]}"
+            )
+        return snap_dir
+
+    @staticmethod
+    def _load_manifest(snap_dir: str) -> Dict[str, Any]:
+        with open(os.path.join(snap_dir, "manifest.json"), "r", encoding="utf-8") as f:
+            return json.load(f)
 
     def create_snapshot(
         self,
@@ -260,42 +317,34 @@ class WorkspaceSandbox:
         with open(os.path.join(snap_dir, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
 
+        for old_id in self._snapshot_ids()[:-SNAPSHOT_KEEP]:
+            shutil.rmtree(os.path.join(self.snapshots_dir, old_id), ignore_errors=True)
         return snap_id
 
-    def list_snapshots(self) -> List[Dict[str, Any]]:
-        if not os.path.isdir(self.snapshots_dir):
-            return []
+    def list_snapshots(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Snapshot summaries, oldest first; with limit, only the newest `limit` manifests are read."""
+        ids = self._snapshot_ids()
+        if limit is not None:
+            ids = ids[-limit:] if limit > 0 else []
         result: List[Dict[str, Any]] = []
-        for name in sorted(os.listdir(self.snapshots_dir)):
-            mpath = os.path.join(self.snapshots_dir, name, "manifest.json")
-            if os.path.isfile(mpath):
-                try:
-                    with open(mpath, "r", encoding="utf-8") as f:
-                        m = json.load(f)
-                    result.append(
-                        {
-                            "snapshot_id": m.get("snapshot_id", name),
-                            "created_utc": m.get("created_utc", ""),
-                            "summary": m.get("summary", ""),
-                            "files": [x["relpath"] for x in m.get("files", [])],
-                        }
-                    )
-                except Exception:
-                    pass
+        for sid in ids:
+            try:
+                m = self._load_manifest(os.path.join(self.snapshots_dir, sid))
+            except (OSError, ValueError):
+                continue
+            result.append(
+                {
+                    "snapshot_id": m.get("snapshot_id", sid),
+                    "created_utc": m.get("created_utc", ""),
+                    "summary": m.get("summary", ""),
+                    "files": [x["relpath"] for x in m.get("files", [])],
+                }
+            )
         return result
 
     def diff_snapshot(self, snapshot_id: Optional[str] = None) -> Dict[str, Any]:
-        snaps = self.list_snapshots()
-        if not snaps:
-            raise ValueError(f"No snapshots available in '{self.name}/.nerve/snapshots/'")
-        snap_ids = [s["snapshot_id"] for s in snaps]
-        target_id = snapshot_id or snap_ids[-1]
-        if target_id not in snap_ids:
-            raise ValueError(f"Snapshot '{target_id}' not found.")
-
-        snap_dir = os.path.join(self.snapshots_dir, target_id)
-        with open(os.path.join(snap_dir, "manifest.json"), "r", encoding="utf-8") as f:
-            manifest = json.load(f)
+        snap_dir = self._snapshot_dir(snapshot_id)
+        manifest = self._load_manifest(snap_dir)
 
         diffs: Dict[str, str] = {}
         for item in manifest.get("files", []):
@@ -319,25 +368,16 @@ class WorkspaceSandbox:
 
         return {
             "workspace": self.name,
-            "snapshot_id": target_id,
+            "snapshot_id": os.path.basename(snap_dir),
             "summary": manifest.get("summary", ""),
             "created_utc": manifest.get("created_utc", ""),
             "diffs_against_current": diffs,
         }
 
     def restore_snapshot(self, snapshot_id: Optional[str] = None) -> Dict[str, Any]:
-        self.require_writable("snapshot_manage(restore)")
-        snaps = self.list_snapshots()
-        if not snaps:
-            raise ValueError(f"No snapshots available in '{self.name}/.nerve/snapshots/'")
-        snap_ids = [s["snapshot_id"] for s in snaps]
-        target_id = snapshot_id or snap_ids[-1]
-        if target_id not in snap_ids:
-            raise ValueError(f"Snapshot '{target_id}' not found. Available: {snap_ids[-5:]}")
-
-        snap_dir = os.path.join(self.snapshots_dir, target_id)
-        with open(os.path.join(snap_dir, "manifest.json"), "r", encoding="utf-8") as f:
-            manifest = json.load(f)
+        self.require_writable("restore_snapshot")
+        snap_dir = self._snapshot_dir(snapshot_id)
+        manifest = self._load_manifest(snap_dir)
 
         restored: List[str] = []
         removed: List[str] = []
@@ -357,27 +397,10 @@ class WorkspaceSandbox:
         shutil.rmtree(snap_dir, ignore_errors=True)
         return {
             "workspace": self.name,
-            "snapshot_id": target_id,
+            "snapshot_id": os.path.basename(snap_dir),
             "restored_files": restored,
             "removed_created_files": removed,
-            "remaining_snapshots": len(self.list_snapshots()),
-        }
-
-    def prune_snapshots(self, keep_last: int = 5) -> Dict[str, Any]:
-        self.require_writable("snapshot_manage(prune)")
-        snaps = self.list_snapshots()
-        keep = max(int(keep_last), 0)
-        to_delete = snaps[:-keep] if keep > 0 else snaps
-        pruned: List[str] = []
-        for s in to_delete:
-            sid = s["snapshot_id"]
-            shutil.rmtree(os.path.join(self.snapshots_dir, sid), ignore_errors=True)
-            pruned.append(sid)
-        return {
-            "workspace": self.name,
-            "pruned_count": len(pruned),
-            "pruned_ids": pruned,
-            "remaining_snapshots": len(self.list_snapshots()),
+            "remaining_snapshots": self.snapshot_count(),
         }
 
 
@@ -422,7 +445,7 @@ class WorkspaceRegistry:
                     "root": ws.root,
                     "description": ws.description,
                     "has_memory": os.path.isfile(ws.memory_path),
-                    "snapshots": len(ws.list_snapshots()),
+                    "snapshots": ws.snapshot_count(),
                 }
             )
         return out

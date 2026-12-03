@@ -41,6 +41,10 @@ class NerveServer:
         self.start_time = time.time()
         self._log_lock = threading.Lock()
         self._telemetry: List[Dict[str, Any]] = []
+        self._log_fh = None
+        if config.log_file:
+            os.makedirs(os.path.dirname(os.path.abspath(config.log_file)), exist_ok=True)
+            self._log_fh = open(config.log_file, "a", encoding="utf-8")
         self.httpd: Optional[ThreadingHTTPServer] = None
         self.dispatcher = ToolDispatcher(
             config,
@@ -61,10 +65,9 @@ class NerveServer:
             self._telemetry.append(entry)
             if len(self._telemetry) > 120:
                 self._telemetry = self._telemetry[-120:]
-            if self.config.log_file:
-                os.makedirs(os.path.dirname(os.path.abspath(self.config.log_file)), exist_ok=True)
-                with open(self.config.log_file, "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
+            if self._log_fh is not None:
+                self._log_fh.write(line + "\n")
+                self._log_fh.flush()
             print(line, flush=True)
 
     def handle_jsonrpc(self, msg: Any) -> Optional[Dict[str, Any]]:
@@ -128,7 +131,7 @@ class NerveServer:
         }
 
     def _console_state(self) -> Dict[str, Any]:
-        snaps = {name: ws.list_snapshots() for name, ws in self.registry.workspaces.items()}
+        snaps = {name: ws.list_snapshots(limit=12) for name, ws in self.registry.workspaces.items()}
         with self._log_lock:
             tel = list(self._telemetry[-40:])
         return {
@@ -293,6 +296,13 @@ class NerveServer:
                 self._send_empty(404)
 
             def do_DELETE(self) -> None:
+                path = urlparse(self.path).path
+                if self._check_mcp_path(path):
+                    self._send_empty(405, {"Allow": "POST, OPTIONS"})
+                    return
+                self._send_empty(404)
+
+            def do_HEAD(self) -> None:
                 path = urlparse(self.path).path
                 if self._check_mcp_path(path):
                     self._send_empty(405, {"Allow": "POST, OPTIONS"})
@@ -502,3 +512,5 @@ class NerveServer:
             self.sync_mgr.abort_all()
             self.job_mgr.stop_all()
             httpd.server_close()
+            if self._log_fh is not None:
+                self._log_fh.close()

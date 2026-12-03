@@ -160,22 +160,16 @@ def _extract_brace_symbols(ext: str, text: str) -> Tuple[str, List[SymbolSpan]]:
     return "generic-headings", spans
 
 
-def extract_symbols(abs_path: str) -> Tuple[str, int, List[SymbolSpan]]:
-    _, ext = os.path.splitext(abs_path)
-    ext_lower = ext.lower()
-    with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-        text = f.read(512 * 1024)
-    total_lines = len(text.splitlines())
-    if ext_lower == ".py":
-        mode, spans = _extract_python_symbols(text)
-    else:
-        mode, spans = _extract_brace_symbols(ext_lower, text)
-    return mode, total_lines, spans
+def extract_symbols(path: str, text: str) -> Tuple[str, List[SymbolSpan]]:
+    """Outline `text` (content of `path`; the extension picks the parser)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        return _extract_python_symbols(text)
+    return _extract_brace_symbols(ext, text)
 
 
-def find_symbol_span(abs_path: str, symbol: str) -> Tuple[Optional[SymbolSpan], List[str]]:
+def find_symbol_span(spans: List[SymbolSpan], symbol: str) -> Tuple[Optional[SymbolSpan], List[str]]:
     """Locate symbol by exact qualified name, exact short name, or case-insensitive match."""
-    _, _, spans = extract_symbols(abs_path)
     target = symbol.strip()
     for sp in spans:
         if sp.qualified_name == target:

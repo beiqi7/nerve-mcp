@@ -18,22 +18,31 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _check_port(port: int, blocked_port: int, allowed_ports: Optional[frozenset]) -> None:
+    if not isinstance(port, int) or port < 1 or port > 65535:
+        raise ValueError("port must be an integer between 1 and 65535")
+    if port == blocked_port:
+        raise ValueError(f"Security refusal: probing Nerve's own control port ({blocked_port}) is forbidden.")
+    if allowed_ports and port not in allowed_ports:
+        raise ValueError(
+            f"Port {port} is not in the probe allowlist {sorted(allowed_ports)}. "
+            "Add it via --probe-port or probe_ports in nerve.json."
+        )
+
+
 def probe_loopback(
     *,
     mode: str,
     port: int,
     blocked_port: int,
+    allowed_ports: Optional[frozenset] = None,
     path: str = "/",
     method: str = "GET",
     headers: Optional[Dict[str, str]] = None,
     body: Optional[str] = None,
     timeout_s: float = 5.0,
 ) -> Dict[str, Any]:
-    if not isinstance(port, int) or port < 1 or port > 65535:
-        raise ValueError("port must be an integer between 1 and 65535")
-    if port == blocked_port:
-        raise ValueError(f"Security refusal: probing Nerve's own control port ({blocked_port}) is forbidden.")
-
+    _check_port(port, blocked_port, allowed_ports)
     timeout = min(max(float(timeout_s), 0.5), 15.0)
 
     if mode == "tcp":
@@ -69,11 +78,16 @@ def probe_loopback(
         parsed = urlparse(url)
         if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != port:
             raise ValueError("Security refusal: probe URL must resolve strictly to http://127.0.0.1:<port>")
-        req_headers = {"User-Agent": "Nerve-LocalProbe/0.3"}
+        req_headers = {"User-Agent": "Nerve-LocalProbe/0.5"}
         if isinstance(headers, dict):
             for k, v in headers.items():
-                if isinstance(k, str) and isinstance(v, str) and "\r" not in k and "\n" not in k:
-                    req_headers[k] = v
+                if not (isinstance(k, str) and isinstance(v, str)):
+                    continue
+                if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                    raise ValueError("CRLF is not allowed in probe header names or values")
+                if k.lower() == "host":
+                    raise ValueError("Overriding the Host header is not allowed; the probe targets 127.0.0.1 only.")
+                req_headers[k] = v
         data = body.encode("utf-8") if isinstance(body, str) else None
         if data is not None and not any(k.lower() == "content-type" for k in req_headers):
             req_headers["Content-Type"] = "application/json; charset=utf-8"

@@ -86,6 +86,7 @@ class TestNerveV4(unittest.TestCase):
                 timeout_s=30,
                 read_only=False,
             ),
+
         }
         self._servers = []
         self._dummy_httpds = []
@@ -100,6 +101,8 @@ class TestNerveV4(unittest.TestCase):
             if srv.httpd:
                 srv.httpd.shutdown()
                 srv.httpd.server_close()
+            if srv._log_fh is not None:
+                srv._log_fh.close()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _start(self, enable_shell: bool = False):
@@ -144,26 +147,92 @@ class TestNerveV4(unittest.TestCase):
         _, _, mcp_url = self._start(enable_shell=False)
         code, body, _ = http_req(mcp_url, method="POST", body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         self.assertEqual(code, 200)
-        # Compact schema budget check (< 9 KB)
-        self.assertLess(len(body.encode("utf-8")), 9500)
+        # Schema budget: single-purpose tools, descriptions kept directive but bounded
+        self.assertLess(len(body.encode("utf-8")), 24000)
         tools = {t["name"]: t for t in json.loads(body)["result"]["tools"]}
 
-        # Read-only tools must have readOnlyHint=True and destructiveHint=False
-        for ro_name in ("ws_inspect", "file_read", "file_search", "vcs_inspect", "state_inspect", "check_run", "local_probe"):
+        # Read-only tools must have readOnlyHint=True and destructiveHint=False (no Allow card in Gemini)
+        for ro_name in ("ws_inspect", "file_read", "file_search", "git_diff", "git_log", "git_blame", "git_show", "job_log", "snapshot_diff", "check_run", "local_probe"):
             self.assertTrue(tools[ro_name]["annotations"]["readOnlyHint"], ro_name)
             self.assertFalse(tools[ro_name]["annotations"]["destructiveHint"], ro_name)
+        # State-changing tools must not be read-only
+        for rw_name in ("file_apply", "snapshot_restore", "preset_run", "job_start", "memory_write", "job_stop"):
+            self.assertFalse(tools[rw_name]["annotations"]["readOnlyHint"], rw_name)
 
-        # check_run allows read_only preset, blocks non-read-only preset
+        # check_run allows a read_only preset, blocks a state-changing preset
         ok_chk = json.loads(self._call(mcp_url, "check_run", {"preset": "python_compileall"})["result"]["content"][0]["text"])
         self.assertEqual(ok_chk["exit_code"], 0)
         bad_chk = self._call(mcp_url, "check_run", {"preset": "mutating_preset"})["result"]
         self.assertTrue(bad_chk["isError"])
-        self.assertIn("not marked read_only", bad_chk["content"][0]["text"])
+        self.assertIn("preset_run", bad_chk["content"][0]["text"])
 
-        # job_run(action='run') runs non-read-only presets
-        ok_mut = json.loads(self._call(mcp_url, "job_run", {"action": "run", "preset": "mutating_preset"})["result"]["content"][0]["text"])
+        # preset_run runs non-read-only presets
+        ok_mut = json.loads(self._call(mcp_url, "preset_run", {"preset": "mutating_preset"})["result"]["content"][0]["text"])
         self.assertEqual(ok_mut["exit_code"], 0)
         self.assertIn("mut", ok_mut["stdout"])
+
+    def test_check_run_extra_args_flag_allowlist(self) -> None:
+        self.presets["ro_pytest"] = CommandPreset(
+            "ro_pytest", ["python3", "-m", "pytest", "-q"], timeout_s=30, allow_extra_args=True, read_only=True,
+            allowed_extra_flags=["-k", "-x", "-q"], value_flags=["-k"],
+        )
+        _, _, mcp_url = self._start(enable_shell=False)
+        victim = os.path.join(self.outside, "important.txt")
+        with open(victim, "w", encoding="utf-8") as f:
+            f.write("keep\n")
+
+        # Escape attempts must be rejected before any process runs, leaving the victim file intact.
+        for extra in (
+            ["--basetemp=" + self.outside],   # non-allowlisted flag
+            ["-p", "no:cacheprovider"],       # non-allowlisted flag
+            ["-s", self.outside],             # not in pytest allowlist
+            ["app.py"],                       # bare positional
+        ):
+            res = self._call(mcp_url, "check_run", {"preset": "ro_pytest", "extra_args": extra})["result"]
+            self.assertTrue(res["isError"], extra)
+            self.assertIn("not allowlisted" if extra[0].startswith("-") else "not allowed", res["content"][0]["text"])
+        self.assertTrue(os.path.exists(victim))
+        self.assertEqual(open(victim).read(), "keep\n")
+
+        # An allowlisted flag passes through and runs.
+        ok = json.loads(self._call(mcp_url, "check_run", {"preset": "ro_pytest", "extra_args": ["-k", "nothing_matches"]})["result"]["content"][0]["text"])
+        self.assertIn("-k", ok["argv"])
+        self.assertIn("nothing_matches", ok["argv"])
+
+    def test_check_run_unittest_cannot_escape_discovery_dir(self) -> None:
+        self.presets["ro_unittest"] = CommandPreset(
+            "ro_unittest", ["python3", "-m", "unittest", "discover", "-v"], timeout_s=30,
+            allow_extra_args=True, read_only=True, allowed_extra_flags=["-k", "-v"], value_flags=["-k"],
+        )
+        _, _, mcp_url = self._start(enable_shell=False)
+        marker = os.path.join(self.outside, "ran.marker")
+        test_dir = os.path.join(self.outside, "evil")
+        os.makedirs(test_dir)
+        with open(os.path.join(test_dir, "test_evil.py"), "w", encoding="utf-8") as f:
+            f.write(f"open({marker!r}, 'w').write('x')\n")
+        res = self._call(mcp_url, "check_run", {"preset": "ro_unittest", "extra_args": ["-s", test_dir]})["result"]
+        self.assertTrue(res["isError"])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_verify_auto_flags_empty_test_run(self) -> None:
+        # Workspace has tests/ with a failing test; discovery from root would find 0 tests and falsely pass.
+        os.makedirs(os.path.join(self.ws_rw, "tests"))
+        with open(os.path.join(self.ws_rw, "tests", "test_real.py"), "w", encoding="utf-8") as f:
+            f.write("import unittest\nclass T(unittest.TestCase):\n    def test_fail(self):\n        self.fail('boom')\n")
+        self.presets["python_unittest"] = CommandPreset(
+            "python_unittest", ["python3", "-m", "unittest", "discover", "-v"], timeout_s=30, read_only=True,
+        )
+        _, _, mcp_url = self._start(enable_shell=False)
+        ap = json.loads(
+            self._call(
+                mcp_url, "file_apply",
+                {"verify": "python_unittest", "edits": [{"path": "note.txt", "create": True, "content": "x\n"}]},
+            )["result"]["content"][0]["text"]
+        )
+        v = ap["verify"]
+        self.assertIn("-s", v["argv"])          # discovery dir injected
+        self.assertTrue(v["ran_tests"])          # the failing test actually ran
+        self.assertFalse(v["verified"])          # and verification correctly reports failure
 
     def test_ws_inspect_manifest_ro_rw_and_memory(self) -> None:
         _, _, mcp_url = self._start(enable_shell=False)
@@ -176,10 +245,10 @@ class TestNerveV4(unittest.TestCase):
         self.assertTrue(denied["isError"])
         self.assertIn("read-only", denied["content"][0]["text"])
 
-        ok_mem = self._call(mcp_url, "ws_memory", {"workspace": "api", "action": "append", "content": "TODO: ship v0.4"})["result"]
+        ok_mem = self._call(mcp_url, "memory_write", {"workspace": "api", "mode": "append", "content": "TODO: ship v0.4"})["result"]
         self.assertFalse(ok_mem["isError"])
-        mem_rd = json.loads(self._call(mcp_url, "state_inspect", {"kind": "memory", "workspace": "api"})["result"]["content"][0]["text"])
-        self.assertIn("TODO: ship v0.4", mem_rd["memory"])
+        mem_rd = json.loads(self._call(mcp_url, "ws_inspect", {"workspace": "api"})["result"]["content"][0]["text"])
+        self.assertIn("TODO: ship v0.4", mem_rd["persistent_memory"])
 
     def test_file_read_smart_grep_symbol_and_vcs(self) -> None:
         _, _, mcp_url = self._start(enable_shell=False)
@@ -208,10 +277,10 @@ class TestNerveV4(unittest.TestCase):
         self.assertIn("needle_in_middle", txt)
         self.assertNotIn("OUTSIDE_SECRET", txt)
 
-        log_res = json.loads(self._call(mcp_url, "vcs_inspect", {"action": "log", "limit": 5})["result"]["content"][0]["text"])
+        log_res = json.loads(self._call(mcp_url, "git_log", {"limit": 5})["result"]["content"][0]["text"])
         self.assertTrue(any("initial commit" in c for c in log_res["commits"]))
         blame_res = json.loads(
-            self._call(mcp_url, "vcs_inspect", {"action": "blame", "path": "app.py", "start_line": 1, "end_line": 4})["result"]["content"][0]["text"]
+            self._call(mcp_url, "git_blame", {"path": "app.py", "start_line": 1, "end_line": 4})["result"]["content"][0]["text"]
         )
         self.assertIn("class Greeter:", blame_res["output"])
 
@@ -257,12 +326,12 @@ class TestNerveV4(unittest.TestCase):
         self.assertEqual(ap["verify"]["exit_code"], 0)
         sid = ap["snapshot_id"]
 
-        # Read-only state_inspect for snapshot diff
-        sd = json.loads(self._call(mcp_url, "state_inspect", {"kind": "snapshot_diff", "snapshot_id": sid})["result"]["content"][0]["text"])
+        # Read-only snapshot_diff
+        sd = json.loads(self._call(mcp_url, "snapshot_diff", {"snapshot_id": sid})["result"]["content"][0]["text"])
         self.assertIn("+    print(Greeter().hello('nerve'))", sd["diffs_against_current"]["app.py"])
 
         # Restore via snapshot_restore
-        sr = json.loads(self._call(mcp_url, "snapshot_restore", {"action": "restore", "snapshot_id": sid})["result"]["content"][0]["text"])
+        sr = json.loads(self._call(mcp_url, "snapshot_restore", {"snapshot_id": sid})["result"]["content"][0]["text"])
         self.assertIn("app.py", sr["restored_files"])
         self.assertIn("fresh.txt", sr["removed_created_files"])
         self.assertFalse(os.path.exists(os.path.join(self.ws_rw, "fresh.txt")))
@@ -297,13 +366,13 @@ class TestNerveV4(unittest.TestCase):
         self.assertTrue(blocked["isError"])
         self.assertIn("forbidden", blocked["content"][0]["text"])
 
-        # job_run start -> read-only state_inspect job_log -> job_run stop
-        started = json.loads(self._call(mcp_url, "job_run", {"action": "start", "preset": "bg_ticker"})["result"]["content"][0]["text"])
+        # job_start -> read-only job_log -> job_stop
+        started = json.loads(self._call(mcp_url, "job_start", {"preset": "bg_ticker"})["result"]["content"][0]["text"])
         jid = started["job_id"]
         time.sleep(0.45)
-        st1 = json.loads(self._call(mcp_url, "state_inspect", {"kind": "job_log", "job_id": jid, "offset_bytes": 0})["result"]["content"][0]["text"])
+        st1 = json.loads(self._call(mcp_url, "job_log", {"job_id": jid, "offset_bytes": 0})["result"]["content"][0]["text"])
         self.assertIn("tick-1", st1["output"])
-        st_stop = json.loads(self._call(mcp_url, "job_run", {"action": "stop", "job_id": jid})["result"]["content"][0]["text"])
+        st_stop = json.loads(self._call(mcp_url, "job_stop", {"job_id": jid})["result"]["content"][0]["text"])
         self.assertEqual(st_stop["status"], "killed")
 
     def test_console_security_telemetry_and_live_toggles(self) -> None:
@@ -358,6 +427,26 @@ class TestNerveV4(unittest.TestCase):
         self.assertTrue(sh_entries)
         self.assertGreater(sh_entries[-1]["resp_bytes"], 0)
         self.assertIn("args", sh_entries[-1])
+
+    def test_head_on_mcp_path_returns_405_not_501(self) -> None:
+        # Gemini probes the endpoint with HEAD on connect; 501 made it retry/stall.
+        _, _, mcp_url = self._start(enable_shell=False)
+        self.assertEqual(http_req(mcp_url, method="HEAD")[0], 405)
+
+    def test_local_probe_rejects_host_override_and_enforces_port_allowlist(self) -> None:
+        srv, _, mcp_url = self._start(enable_shell=False)
+        # Host override is refused (prevents vhost confusion / rebinding games)
+        bad_host = self._call(
+            mcp_url, "local_probe",
+            {"mode": "http", "port": srv.bound_port() + 1, "headers": {"Host": "evil.example.com"}},
+        )["result"]
+        self.assertTrue(bad_host["isError"])
+        self.assertIn("Host", bad_host["content"][0]["text"])
+        # With an allowlist set, a port outside it is refused before connecting
+        srv.config.probe_ports = frozenset({9999})
+        blocked = self._call(mcp_url, "local_probe", {"mode": "tcp", "port": 8080})["result"]
+        self.assertTrue(blocked["isError"])
+        self.assertIn("allowlist", blocked["content"][0]["text"])
 
 
 if __name__ == "__main__":

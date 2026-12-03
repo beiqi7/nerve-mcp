@@ -76,6 +76,67 @@ def auto_detect_verify_preset(workspace_root: str, presets: Dict[str, CommandPre
     return None
 
 
+def sanitize_extra_args(preset: CommandPreset, extra_args: List[str]) -> List[str]:
+    """Validate model-supplied extra_args against a preset's flag allowlist (fail-closed).
+
+    Rejects any option not explicitly allowlisted and any bare positional argument, so a
+    read-only preset cannot be steered into writing or executing outside the workspace
+    (e.g. pytest --basetemp=..., -p plugin; unittest -s DIR; go test -exec).
+    """
+    if not isinstance(extra_args, list) or not all(isinstance(x, str) for x in extra_args):
+        raise ValueError("'extra_args' must be an array of strings")
+    allowed = set(preset.allowed_extra_flags)
+    value_flags = set(preset.value_flags)
+    clean: List[str] = []
+    i = 0
+    n = len(extra_args)
+    while i < n:
+        tok = extra_args[i]
+        if not tok.startswith("-"):
+            raise ValueError(
+                f"Preset '{preset.name}': bare argument '{tok}' is not allowed via extra_args "
+                f"(permitted flags: {sorted(allowed) or 'none'})."
+            )
+        flag, sep, _inline = tok.partition("=")
+        if flag not in allowed:
+            raise ValueError(
+                f"Preset '{preset.name}': flag '{flag}' is not allowlisted (permitted: {sorted(allowed) or 'none'})."
+            )
+        clean.append(tok)
+        if flag in value_flags and not sep:
+            if i + 1 >= n:
+                raise ValueError(f"Preset '{preset.name}': flag '{flag}' requires a value.")
+            val = extra_args[i + 1]
+            if val.startswith("-"):
+                raise ValueError(f"Preset '{preset.name}': flag '{flag}' requires a non-flag value, got '{val}'.")
+            clean.append(val)
+            i += 2
+            continue
+        i += 1
+    return clean
+
+
+def effective_verify_argv(preset: CommandPreset, workspace_root: str) -> List[str]:
+    """argv for an auto-verify run; inject a trusted unittest discovery dir so tests are actually found."""
+    argv = list(preset.argv)
+    if "unittest" in preset.argv and "discover" in preset.argv and "-s" not in argv:
+        start = "tests" if os.path.isdir(os.path.join(workspace_root, "tests")) else "."
+        argv += ["-s", start]
+    return argv
+
+
+def verify_ran_tests(preset: CommandPreset, result: Dict[str, Any]) -> Optional[bool]:
+    """Best-effort: did the verification actually execute tests? None when not a test preset."""
+    if "unittest" in preset.argv:
+        combined = (result.get("stdout") or "") + (result.get("stderr") or "")
+        if "Ran 0 tests" in combined:
+            return False
+        return "Ran " in combined
+    if "pytest" in preset.argv:
+        return result.get("exit_code") != 5  # pytest exit 5 = no tests collected
+    return None
+
+
 class SyncProcessManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -327,6 +388,7 @@ class JobManager:
         status = self._refresh_state(job)
         return {
             "job_id": job.job_id,
+            "workspace": job.workspace,
             "was_running": was_running,
             "status": status,
             "exit_code": job.proc.poll(),

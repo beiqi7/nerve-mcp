@@ -27,6 +27,8 @@ class CommandPreset:
     timeout_s: int = 30
     allow_extra_args: bool = False
     read_only: bool = False
+    allowed_extra_flags: List[str] = field(default_factory=list)
+    value_flags: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -42,6 +44,7 @@ class NerveConfig:
     runtime_dir: str = ".runtime"
     log_file: Optional[str] = None
     config_path: Optional[str] = None
+    probe_ports: frozenset = frozenset()
 
 
 DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -72,6 +75,8 @@ DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
         "timeout_s": 120,
         "allow_extra_args": True,
         "read_only": True,
+        "allowed_extra_flags": ["-k", "-x", "-q", "-v", "-l", "--lf", "--ff", "--maxfail"],
+        "value_flags": ["-k", "--maxfail"],
     },
     "python_unittest": {
         "argv": ["python3", "-m", "unittest", "discover", "-v"],
@@ -79,6 +84,8 @@ DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
         "timeout_s": 120,
         "allow_extra_args": True,
         "read_only": True,
+        "allowed_extra_flags": ["-k", "-v", "-f"],
+        "value_flags": ["-k"],
     },
     "go_test": {
         "argv": ["go", "test", "./..."],
@@ -86,6 +93,8 @@ DEFAULT_PRESETS: Dict[str, Dict[str, Any]] = {
         "timeout_s": 120,
         "allow_extra_args": True,
         "read_only": True,
+        "allowed_extra_flags": ["-run", "-count", "-short", "-v", "-timeout"],
+        "value_flags": ["-run", "-count", "-timeout"],
     },
     "npm_test": {
         "argv": ["npm", "test"],
@@ -136,6 +145,8 @@ def parse_presets(raw_presets: Dict[str, Any]) -> Dict[str, CommandPreset]:
             timeout_s=min(max(int(spec.get("timeout_s", 30)), 1), 180),
             allow_extra_args=bool(spec.get("allow_extra_args", False)),
             read_only=bool(spec.get("read_only", False)),
+            allowed_extra_flags=[str(x) for x in spec.get("allowed_extra_flags", []) if isinstance(x, str)],
+            value_flags=[str(x) for x in spec.get("value_flags", []) if isinstance(x, str)],
         )
     return presets
 
@@ -161,6 +172,7 @@ def load_nerve_config(
     max_read_bytes: int = 96 * 1024,
     runtime_dir: str = ".runtime",
     log_file: Optional[str] = None,
+    probe_ports: Optional[List[int]] = None,
 ) -> NerveConfig:
     raw: Dict[str, Any] = {}
     if config_path and os.path.isfile(config_path):
@@ -221,6 +233,16 @@ def load_nerve_config(
     enable_shell = bool(enable_shell_flag or raw.get("allow_shell_run", False))
     secret_key = load_or_create_key(key_file, os.environ.get("NERVE_SECRET_KEY"))
 
+    ports: set = set()
+    for p in list(raw.get("probe_ports", []) or []) + list(probe_ports or []):
+        try:
+            pi = int(p)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid probe port: {p!r}")
+        if pi < 1 or pi > 65535:
+            raise ValueError(f"probe port out of range: {pi}")
+        ports.add(pi)
+
     return NerveConfig(
         workspaces=workspaces,
         default_workspace=default_ws,
@@ -233,4 +255,5 @@ def load_nerve_config(
         runtime_dir=os.path.abspath(runtime_dir),
         log_file=log_file,
         config_path=os.path.abspath(config_path) if config_path else None,
+        probe_ports=frozenset(ports),
     )

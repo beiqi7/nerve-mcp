@@ -23,9 +23,9 @@
    - 每个工作区统一在 `.nerve/` 下维护 `memory.md`（跨对话持久化笔记与 TODO）和 `snapshots/`（原子变更检查点）。
    - `ws_inspect` 首轮自动提取 `package.json` scripts、`Makefile` targets、Python/Go/Rust/Docker 技术栈与项目记忆，新开 Gemini 网页对话立刻接上进度，不再失忆。
 4. **智能阅读、完整 Git 审计与 Dry-Run 原子变更**
-   - **`file_read`**：单次最多 8 目标，支持**按符号直读**（如 `symbol="Greeter.hello"`，Python AST + Go/Rust/JS/TS/C/C++/Shell）、`outline_only`、行区间，以及**大文件（>250 行）自动返回头部 + 符号大纲**的省上下文模式。
-   - **`vcs_inspect`**：一站式只读 Git 工具（`diff` / `log` / `blame` / `show`）。
-   - **`file_apply`** + **`snapshot_manage`**：内存两阶段校验（任一不匹配零落盘）、`dry_run=true` 先预览完整 diff、`verify="auto"` 自动识别语言测试/检查、快照 `list` / `diff` / `restore` / `prune`。
+   - **`file_read`**：单次最多 8 目标，支持**按符号直读**（如 `symbol="Greeter.hello"`，Python AST + Go/Rust/JS/TS/C/C++/Shell）、`grep` 片段抽取、`outline_only`、行区间，以及**大文件（>600 行）自动返回头+尾+符号大纲**的省上下文模式。
+   - **只读 Git**：`git_diff` / `git_log` / `git_blame` / `git_show` 四个单一职责工具。
+   - **`file_apply`** + **`snapshot_diff`** / **`snapshot_restore`**：内存两阶段校验（任一不匹配零落盘）、`dry_run=true` 先预览完整 diff、`verify="auto"` 写后自动跑测试并返回 `verified`、每次写入自动存检查点（保留最近 50 个）、失配给最近行提示。
 5. **本机回环 Web 控制台（默认 `127.0.0.1:8731`）**
    零前端构建、内置暗色管理面板：实时 MCP 调用遥测、在线热开关 `shell_run`、热切换工作区 `ro`/`rw`、网页直接编辑 `.nerve/memory.md`、查看后台任务日志并一键强杀、一键恢复检查点；**任何经隧道或反代（含代理头或非回环 IP）访问一律返回 `403`**。
 
@@ -47,24 +47,30 @@ flowchart LR
 
 ---
 
-## 工具清单（默认安全模式 11 个，开启 `--enable-shell` 后 12 个）
+## 工具清单（默认安全模式 17 个，开启 `--enable-shell` 后 18 个）
 
-> **零多余弹窗设计**：所有只读查询、单测/语法检查、后台日志拉取与快照对比均拆分为独立 `readOnlyHint: true` 工具，只有真正写入/改状态的操作才会触发 Gemini 原生 **Allow / Deny** 确认卡片。
+> **零多余弹窗设计**：每个工具单一职责（无 `action=`/`kind=` 大杂烩）。所有只读查询、检查/测试、后台日志与快照对比均标注 `readOnlyHint: true`，Gemini **不弹** Allow/Deny 卡片；只有真正写入/改状态的工具才标注 `destructiveHint` 并触发确认。
 
 | 工具名 | 安全注解 | 功能说明 |
 |---|---|---|
-| `ws_inspect` | `readOnlyHint` | 列出所有工作区、目录树、自动检测的技术栈/脚本、Git 状态、持久化记忆、运行中任务与检查点 |
-| `file_read` | `readOnlyHint` | 单次最多 8 目标：`symbol` 符号直读 / `grep` 文件内正则片段抽取 / `outline_only` / `<=600` 行直读（超长返回头+尾+大纲） |
+| `ws_inspect` | `readOnlyHint` | 列出所有工作区、目录树、技术栈/脚本、Git 状态、持久化记忆、运行中任务与检查点（新对话先调一次） |
+| `file_read` | `readOnlyHint` | 单次最多 8 目标：`symbol` 符号直读 / `grep` 文件内正则抽取 / `outline_only` / 行区间 / `<=600` 行直读（超长返回头+尾+大纲） |
 | `file_search` | `readOnlyHint` | 正则/字面量全文搜索（跳过二进制与构建目录），附上下文行 |
-| `vcs_inspect` | `readOnlyHint` | 只读 Git 审计：`diff` / `log` / `blame` / `show` |
-| `state_inspect` | `readOnlyHint` | 只读查状态：**0 弹窗**拉取后台任务列表、`job_log`（增量 `offset_bytes`）、快照列表、`snapshot_diff` 与工作区记忆 |
-| `check_run` | `readOnlyHint` | **0 弹窗**执行 `read_only: true` 白名单检查/测试预设（`python_unittest`、`pytest`、`go_test`、`cargo_check`、`git_status` 等） |
-| `local_probe` | `readOnlyHint` | 严格 `127.0.0.1` 的 HTTP/TCP 探活（禁止外部 Host、重定向及 Nerve 自身端口） |
-| `ws_memory` | `destructiveHint: false` | 读取 / 追加 / 替换工作区持久化记忆（`.nerve/memory.md`） |
-| `file_apply` | `destructiveHint` | 原子多文件编辑/新建/删除 + `dry_run` 预览 + `.nerve/snapshots/` 自动备份 + `verify="auto"`（有 `tests/` 自动跑单测）+ 失配最近行提示 |
-| `snapshot_restore` | `destructiveHint` | 检查点恢复或清理：`restore` / `prune` |
-| `job_run` | `destructiveHint` | 执行同步预设（`run`）或启停异步后台任务（`start` / `stop`） |
-| `shell_run` | `destructiveHint` | **默认隐藏且拒绝（`-32601`）**：加 `--enable-shell` 或在控制台开启后开放原生 Linux `/bin/bash -lc` |
+| `git_diff` | `readOnlyHint` | 工作区未提交 diff + 未跟踪文件（可 `staged`、指定 `ref` 或 `paths`） |
+| `git_log` | `readOnlyHint` | 最近提交列表（hash/日期/作者/标题） |
+| `git_blame` | `readOnlyHint` | 按行追溯最后修改提交（可限定行区间） |
+| `git_show` | `readOnlyHint` | 单个提交的元数据、stat 与完整 patch |
+| `job_log` | `readOnlyHint` | 增量拉取后台任务输出（`offset_bytes` 续读，返回 `next_offset_bytes`） |
+| `snapshot_diff` | `readOnlyHint` | 某检查点各文件与当前内容的 diff（默认最新检查点） |
+| `check_run` | `readOnlyHint` | **0 弹窗**执行 `read_only` 白名单检查/测试（`extra_args` 受每个预设的 flag 白名单约束） |
+| `local_probe` | `readOnlyHint` | 严格 `127.0.0.1` 的 HTTP/TCP 探活（禁外部 Host、禁重定向、禁 Nerve 自身端口；可选端口白名单） |
+| `memory_write` | `destructiveHint: false` | 追加/覆写工作区持久化记忆（`.nerve/memory.md`；读用 `ws_inspect`） |
+| `job_stop` | `destructiveHint: false` | 按 `job_id` 终止后台任务（整棵进程组） |
+| `file_apply` | `destructiveHint` | 原子多文件编辑/新建/删除 + `dry_run` 预览 + `.nerve/snapshots/` 自动检查点 + `verify="auto"` 写后自动跑测试并报 `verified` |
+| `snapshot_restore` | `destructiveHint` | 回滚到某检查点（恢复捕获文件、删除新建文件） |
+| `preset_run` | `destructiveHint` | 同步执行可改状态的预设（如 `npm_test`）；只读检查请用 `check_run` |
+| `job_start` | `destructiveHint` | 启动后台任务（预设或 bash 命令），返回 `job_id`；配合 `job_log`/`job_stop`/`local_probe` |
+| `shell_run` | `destructiveHint` | **默认隐藏且拒绝（`-32601`）**：加 `--enable-shell` 或控制台开启后开放原生 `/bin/bash -lc` |
 
 ---
 
@@ -102,10 +108,10 @@ chmod +x ./nerve ./scripts/*.sh
 #### 方式 A：Cloudflare Quick Tunnel（快速试用，免配域名）
 
 ```bash
-# 安全模式（10 工具，不含 shell_run）
+# 安全模式（17 工具，不含 shell_run）
 ./scripts/start.sh
 
-# 命令行临时指定工作区 + 开启 shell_run（11 工具）
+# 命令行临时指定工作区 + 开启 shell_run（18 工具）
 ./scripts/start.sh --root demo=/path/to/demo:rw --enable-shell
 ```
 
@@ -173,8 +179,9 @@ ssh -L 8731:127.0.0.1:8731 user@your-linux-server
 
 - **256-bit 恒定时间路径鉴权**：`hmac.compare_digest` 校验 43 位 URL-safe Base64 密钥；任何错误路径返回空体 `404`，日志中自动脱敏为 `/mcp/<redacted>`。
 - **控制面与数据面硬隔离**：`/`、`/health`、`/abort`、`/api/*` 校验回环来源 IP 且拒绝任何代理转发头（`X-Forwarded-For`、`CF-Connecting-IP`、`X-Real-IP`、`Forwarded` 等），经隧道/反代访问一律 `403`。
-- **路径与权限沙箱**：所有文件操作经 `realpath` 校验并拦截 `..` 穿越、符号链接逃逸和 `.git/` / `.nerve/` 访问；`ro` 工作区禁止一切写入、记忆修改、回滚与 `shell_run`。
-- **SSRF 防护**：`local_probe` 仅允许 `127.0.0.1`，禁用 HTTP 自动重定向，并硬拦截探测 Nerve 自身监听端口。
+- **路径与权限沙箱**：所有文件操作经 `realpath` 校验并拦截 `..` 穿越、符号链接逃逸和 `.git/` / `.nerve/` 访问；文本读写有 4 MiB 上限、二进制/非 UTF-8 文件给出可读错误；`ro` 工作区禁止一切写入、记忆修改、回滚与 `shell_run`。
+- **预设执行加固**：只读预设的 `extra_args` 受**按预设 flag 白名单**约束（fail-closed），拒绝任何未白名单的 flag 与裸位置参数，杜绝 `pytest --basetemp=…`、`unittest -s …`、`go test -exec …` 之类越界写/任意执行。
+- **SSRF 防护**：`local_probe` 仅允许 `127.0.0.1`，禁用 HTTP 自动重定向，拒绝调用方覆写 `Host` 头，硬拦截探测 Nerve 自身端口；可用 `--probe-port`（或 `nerve.json` 的 `probe_ports`）进一步收紧为端口白名单。
 - **密钥随时轮换**：`./nerve rotate-key` 生成新密钥并重启后，旧 URL 立即失效。
 
 ---
