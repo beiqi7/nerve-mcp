@@ -7,7 +7,8 @@ import fnmatch
 import json
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import subprocess
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from .config import NerveConfig
 from .jobs import (
@@ -610,37 +611,54 @@ class ToolDispatcher:
         if not os.path.isdir(start_dir):
             raise ValueError(f"Not a directory: {subpath}")
 
-        tree_lines: List[str] = []
+        # Breadth-first: entries nearer the root claim the budget first, so a deep directory
+        # can no longer crowd top-level files (README, manifests) out of the listing.
+        children: Dict[str, List[Tuple[str, str]]] = {}
+        kept = 0
         truncated = False
-
-        def walk_dir(cur: str, cur_depth: int, indent: str) -> None:
-            nonlocal truncated
-            if cur_depth > depth or truncated:
-                return
-            try:
-                entries = sorted(os.scandir(cur), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
-            except OSError:
-                return
-            for entry in entries:
-                if entry.name in EXCLUDED_DIRS:
+        level = [start_dir]
+        for _ in range(depth):
+            next_level: List[str] = []
+            for cur in level:
+                try:
+                    entries = sorted(
+                        (e for e in os.scandir(cur) if e.name not in EXCLUDED_DIRS),
+                        key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()),
+                    )
+                except OSError:
                     continue
-                if len(tree_lines) >= max_entries:
-                    truncated = True
-                    return
-                is_link = entry.is_symlink()
-                is_dir = entry.is_dir(follow_symlinks=False)
-                if is_dir:
-                    tree_lines.append(f"{indent}{entry.name}/")
-                    walk_dir(entry.path, cur_depth + 1, indent + "  ")
-                else:
-                    suffix = " -> [symlink]" if is_link else ""
-                    try:
-                        size_str = f" ({entry.stat(follow_symlinks=False).st_size}B)"
-                    except OSError:
-                        size_str = ""
-                    tree_lines.append(f"{indent}{entry.name}{size_str}{suffix}")
+                rows: List[Tuple[str, str]] = []
+                for entry in entries:
+                    if kept >= max_entries:
+                        truncated = True
+                        break
+                    kept += 1
+                    if entry.is_dir(follow_symlinks=False):
+                        rows.append((f"{entry.name}/", entry.path))
+                        next_level.append(entry.path)
+                    else:
+                        suffix = " -> [symlink]" if entry.is_symlink() else ""
+                        try:
+                            size_str = f" ({entry.stat(follow_symlinks=False).st_size}B)"
+                        except OSError:
+                            size_str = ""
+                        rows.append((f"{entry.name}{size_str}{suffix}", ""))
+                children[cur] = rows
+                if truncated:
+                    break
+            if truncated or not next_level:
+                break
+            level = next_level
 
-        walk_dir(start_dir, 1, "")
+        tree_lines: List[str] = []
+
+        def emit(cur: str, indent: str) -> None:
+            for label, child in children.get(cur, ()):
+                tree_lines.append(f"{indent}{label}")
+                if child:
+                    emit(child, indent + "  ")
+
+        emit(start_dir, "")
 
         git_info: Dict[str, Any] = {"is_git_repo": False}
         if os.path.isdir(os.path.join(ws.root, ".git")):
@@ -880,6 +898,12 @@ class ToolDispatcher:
         files_scanned = 0
         truncated = False
 
+        # A per-line match is also a match in the whole text unless the pattern inspects
+        # characters outside the line (anchors, lookarounds). Only then is the cheap
+        # whole-file check skipped; it never hides a hit.
+        src = query if use_regex else re.escape(query)
+        prefilter_ok = not use_regex or not any(tok in src for tok in ("^", "$", "\\A", "\\Z", "(?=", "(?!", "(?<"))
+
         def scan_file(abs_file: str) -> None:
             nonlocal files_scanned, truncated
             if truncated:
@@ -900,6 +924,9 @@ class ToolDispatcher:
                 return
 
             files_scanned += 1
+            # Most files hold no match; one whole-text search skips the per-line pass for them.
+            if prefilter_ok and compiled.search(text) is None:
+                return
             lines = text.splitlines()
             for idx, line in enumerate(lines):
                 if compiled.search(line):
@@ -913,15 +940,8 @@ class ToolDispatcher:
         if os.path.isfile(start_dir):
             scan_file(start_dir)
         else:
-            for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
-                dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
-                for fname in sorted(filenames):
-                    full = os.path.join(dirpath, fname)
-                    if os.path.islink(full):
-                        continue
-                    scan_file(full)
-                    if truncated:
-                        break
+            for full in self._candidate_files(ws, start_dir):
+                scan_file(full)
                 if truncated:
                     break
 
@@ -935,6 +955,38 @@ class ToolDispatcher:
                 "hits": hits,
             }
         )
+
+    @staticmethod
+    def _candidate_files(ws: Any, start_dir: str) -> Iterator[str]:
+        """Regular files under start_dir that are worth searching.
+
+        In a git repository this is git's own view (tracked plus untracked, honoring
+        .gitignore), which skips caches, user data, and build output a fixed directory
+        list cannot know about. Elsewhere it falls back to a filesystem walk.
+        """
+        if os.path.isdir(os.path.join(ws.root, ".git")):
+            rel_start = os.path.relpath(start_dir, ws.root)
+            cmd = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+            if rel_start != ".":
+                cmd += ["--", rel_start]
+            try:
+                res = subprocess.run(cmd, cwd=ws.root, capture_output=True, timeout=20, check=True)
+            except (OSError, subprocess.SubprocessError):
+                res = None
+            if res is not None:
+                for rel in sorted(set(res.stdout.decode("utf-8", errors="surrogateescape").split("\0"))):
+                    if not rel or any(part in EXCLUDED_DIRS for part in rel.split("/")):
+                        continue
+                    full = os.path.join(ws.root, rel)
+                    if os.path.isfile(full) and not os.path.islink(full):
+                        yield full
+                return
+        for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+            for fname in sorted(filenames):
+                full = os.path.join(dirpath, fname)
+                if not os.path.islink(full):
+                    yield full
 
     @staticmethod
     def _validate_git_ref(ref: str) -> str:

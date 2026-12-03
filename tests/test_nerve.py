@@ -192,7 +192,8 @@ class TestNerveV4(unittest.TestCase):
             self.assertTrue(res["isError"], extra)
             self.assertIn("not allowlisted" if extra[0].startswith("-") else "not allowed", res["content"][0]["text"])
         self.assertTrue(os.path.exists(victim))
-        self.assertEqual(open(victim).read(), "keep\n")
+        with open(victim, encoding="utf-8") as vf:
+            self.assertEqual(vf.read(), "keep\n")
 
         # An allowlisted flag passes through and runs.
         ok = json.loads(self._call(mcp_url, "check_run", {"preset": "ro_pytest", "extra_args": ["-k", "nothing_matches"]})["result"]["content"][0]["text"])
@@ -447,6 +448,60 @@ class TestNerveV4(unittest.TestCase):
         blocked = self._call(mcp_url, "local_probe", {"mode": "tcp", "port": 8080})["result"]
         self.assertTrue(blocked["isError"])
         self.assertIn("allowlist", blocked["content"][0]["text"])
+
+    def test_ws_inspect_tree_keeps_top_level_entries_when_budget_is_small(self) -> None:
+        # A deep directory used to consume the whole entry budget before root files were listed.
+        deep = os.path.join(self.ws_rw, "aaa_deep")
+        for i in range(40):
+            os.makedirs(os.path.join(deep, f"d{i:02d}"))
+            with open(os.path.join(deep, f"d{i:02d}", "f.txt"), "w", encoding="utf-8") as f:
+                f.write("x\n")
+        _, _, mcp_url = self._start(enable_shell=False)
+        ov = json.loads(self._call(mcp_url, "ws_inspect", {"max_entries": 20})["result"]["content"][0]["text"])
+        top = [ln for ln in ov["tree"].splitlines() if not ln.startswith(" ")]
+        self.assertTrue(ov["tree_truncated"])
+        self.assertTrue(any(ln.startswith("app.py") for ln in top), top)
+        self.assertTrue(any(ln.startswith("Makefile") for ln in top), top)
+
+    def test_file_search_skips_gitignored_files_and_keeps_anchored_matches(self) -> None:
+        with open(os.path.join(self.ws_rw, ".gitignore"), "w", encoding="utf-8") as f:
+            f.write("cache/\n")
+        os.makedirs(os.path.join(self.ws_rw, "cache"))
+        with open(os.path.join(self.ws_rw, "cache", "blob.txt"), "w", encoding="utf-8") as f:
+            f.write("needle_ignored\n")
+        with open(os.path.join(self.ws_rw, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("intro\nneedle_untracked here\n")
+        _, _, mcp_url = self._start(enable_shell=False)
+
+        res = json.loads(self._call(mcp_url, "file_search", {"query": "needle_"})["result"]["content"][0]["text"])
+        paths = {h["path"] for h in res["hits"]}
+        self.assertIn("notes.txt", paths)  # untracked but not ignored is still searched
+        self.assertNotIn("cache/blob.txt", paths)
+
+        # Anchored patterns must still match mid-file lines (whole-text prefilter must not hide them).
+        anchored = json.loads(self._call(mcp_url, "file_search", {"query": "^needle_untracked"})["result"]["content"][0]["text"])
+        self.assertEqual([(h["path"], h["line"]) for h in anchored["hits"]], [("notes.txt", 2)])
+
+    def test_sync_run_keeps_head_and_tail_of_large_output(self) -> None:
+        from nerve_core.jobs import SyncProcessManager
+
+        script = "import sys\nsys.stdout.write('HEAD\\n' + 'x' * 5000000 + '\\nTAIL\\n')\n"
+        res = SyncProcessManager().run(["python3", "-c", script], self.tmpdir, 30.0, head_bytes=1024, tail_bytes=1024)
+        self.assertEqual(res["exit_code"], 0)
+        self.assertTrue(res["stdout_truncated"])
+        self.assertTrue(res["stdout"].startswith("HEAD\n"))
+        self.assertTrue(res["stdout"].endswith("TAIL\n"))
+        self.assertLess(len(res["stdout"]), 4096)
+
+    def test_sync_run_timeout_covers_background_grandchild(self) -> None:
+        # The shell exits at once but leaves a child holding stdout; the run must still end on time.
+        from nerve_core.jobs import SyncProcessManager
+
+        t0 = time.monotonic()
+        res = SyncProcessManager().run(["bash", "-c", "sleep 30 & echo started"], self.tmpdir, 1.5)
+        self.assertLess(time.monotonic() - t0, 8.0)
+        self.assertTrue(res["timed_out"])
+        self.assertIn("started", res["stdout"])
 
 
 if __name__ == "__main__":

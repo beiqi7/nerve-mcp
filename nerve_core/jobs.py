@@ -15,35 +15,79 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from .config import CommandPreset
 
 
-def truncate_head_tail(data: bytes, head_bytes: int, tail_bytes: int) -> Tuple[str, bool]:
-    max_total = head_bytes + tail_bytes
-    if len(data) <= max_total:
-        return data.decode("utf-8", errors="replace"), False
-    omitted = len(data) - max_total
-    head = data[:head_bytes].decode("utf-8", errors="replace")
-    tail = data[-tail_bytes:].decode("utf-8", errors="replace")
-    marker = f"\n... [truncated {omitted} bytes; kept first {head_bytes}B and last {tail_bytes}B] ...\n"
-    return head + marker + tail, True
+class _BoundedCapture:
+    """Keep the first `head` bytes and the last `tail` bytes of a stream, counting the rest."""
+
+    def __init__(self, head: int, tail: int) -> None:
+        self._head_cap = head
+        self._tail_cap = tail
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._total = 0
+        self._lock = threading.Lock()
+
+    def feed(self, chunk: bytes) -> None:
+        with self._lock:
+            self._total += len(chunk)
+            room = self._head_cap - len(self._head)
+            if room > 0:
+                self._head += chunk[:room]
+                chunk = chunk[room:]
+            if chunk and self._tail_cap > 0:
+                self._tail += chunk
+                excess = len(self._tail) - self._tail_cap
+                if excess > 0:
+                    del self._tail[:excess]
+
+    def render(self) -> Tuple[str, bool]:
+        with self._lock:
+            omitted = self._total - len(self._head) - len(self._tail)
+            head = self._head.decode("utf-8", errors="replace")
+            tail = self._tail.decode("utf-8", errors="replace")
+        if omitted <= 0:
+            return head + tail, False
+        marker = f"\n... [truncated {omitted} bytes; kept first {self._head_cap}B and last {self._tail_cap}B] ...\n"
+        return head + marker + tail, True
+
+
+def _pump(pipe: Any, capture: _BoundedCapture) -> None:
+    fd = pipe.fileno()
+    try:
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return
+            capture.feed(chunk)
+    except OSError:
+        return
+    finally:
+        pipe.close()
+
+
+def _signal_group(pgid: int, sig: int) -> bool:
+    """Send `sig` to a process group; False once the group no longer exists."""
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 def terminate_process_group(proc: subprocess.Popen, grace_s: float = 1.5) -> None:
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
+    # Children start with start_new_session=True, so the group id equals the leader's pid,
+    # and the group can still be signalled after the leader exits and is reaped.
+    pgid = proc.pid
+    if not _signal_group(pgid, signal.SIGTERM):
         return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        pass
-    deadline = time.time() + grace_s
-    while time.time() < deadline:
-        if proc.poll() is not None:
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        proc.poll()
+        if not _signal_group(pgid, 0):
             return
         time.sleep(0.05)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
+    _signal_group(pgid, signal.SIGKILL)
 
 
 def auto_detect_verify_preset(workspace_root: str, presets: Dict[str, CommandPreset]) -> Optional[str]:
@@ -174,29 +218,44 @@ class SyncProcessManager:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            preexec_fn=os.setsid,
+            start_new_session=True,
         )
         with self._lock:
             self._active.add(proc)
 
+        out_cap = _BoundedCapture(head_bytes, tail_bytes)
+        err_cap = _BoundedCapture(head_bytes, tail_bytes)
+        pumps = [
+            threading.Thread(target=_pump, args=(proc.stdout, out_cap), daemon=True),
+            threading.Thread(target=_pump, args=(proc.stderr, err_cap), daemon=True),
+        ]
+        for t in pumps:
+            t.start()
+
         timed_out = False
         try:
             try:
-                out_b, err_b = proc.communicate(timeout=timeout_s)
+                proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 terminate_process_group(proc)
-                try:
-                    out_b, err_b = proc.communicate(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    out_b, err_b = b"", b""
+                proc.wait()
+            # A background grandchild may still hold the pipes open; give it the rest of the budget.
+            pump_deadline = t0 + timeout_s
+            for t in pumps:
+                t.join(max(0.0, pump_deadline - time.monotonic()))
+            if any(t.is_alive() for t in pumps):
+                timed_out = True
+                terminate_process_group(proc)
+                for t in pumps:
+                    t.join(2.0)
         finally:
             with self._lock:
                 self._active.discard(proc)
 
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
-        stdout_str, stdout_trunc = truncate_head_tail(out_b or b"", head_bytes, tail_bytes)
-        stderr_str, stderr_trunc = truncate_head_tail(err_b or b"", head_bytes, tail_bytes)
+        stdout_str, stdout_trunc = out_cap.render()
+        stderr_str, stderr_trunc = err_cap.render()
 
         return {
             "exit_code": proc.returncode,
@@ -269,7 +328,7 @@ class JobManager:
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             env=env,
-            preexec_fn=os.setsid,
+            start_new_session=True,
         )
         job = BackgroundJob(
             job_id=job_id,

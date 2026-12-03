@@ -92,7 +92,7 @@ class NerveServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": negotiated,
-                    "capabilities": {"tools": {"listChanged": True}},
+                    "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "nerve", "version": __version__},
                     "instructions": build_server_instructions(self.config, self.registry),
                 },
